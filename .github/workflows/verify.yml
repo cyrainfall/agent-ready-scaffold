@@ -51,19 +51,43 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      # Windows runner 上没有 make，而这正是我们要测的路径：
-      # 骨架必须能靠 tools/run.py 走通，而不是要求使用者先去装 make。
-      # 所以这里**故意不装** make，并在日志里明确写出走的是哪条路径，
-      # 免得以后有人以为「CI 绿了说明 make 那条路也对」。
-      - name: 确认执行路径（有没有 make）
+      # 这里踩过一次「CI 假绿」，值得写清楚：
+      # GitHub 的 windows-2022 runner **预装了 GNU Make 4.4.1**（MSYS2 带进来的），
+      # 所以第一版 CI 在 Windows 上其实走的是 make，从来没测过 tools/run.py——
+      # 而普通 Windows 用户（Git Bash / Anaconda）根本没有 make。
+      # CI 绿了，但绿的是那条本来就没坏的路。
+      #
+      # 做法：在 Windows 上把 make 从 PATH 里摘掉，再用一条**断言**确认真的走 run.py。
+      # 没有断言的话，下次 runner 镜像一变，这条腿会静默退回走 make，而我们不会知道。
+      - name: 摘掉 make，强制走 tools/run.py
+        if: runner.os == 'Windows'
         shell: bash
         run: |
-          if command -v make >/dev/null 2>&1; then
-            echo "make 存在 → 走 make"
-            make --version | head -1
-          else
-            echo "make 不存在 → 走 tools/run.py（这正是要验证的那条路）"
+          # 只摘掉「装着 make 的那个目录」，不要整体删 /usr/bin ——
+          # bash 自己就在 /usr/bin，删了整条腿连脚本都跑不起来。
+          # 先问出 make 的真实位置，再把它的父目录从 PATH 里去掉。
+          MAKE_PATH=$(command -v make || true)
+          echo "make 在：${MAKE_PATH:-（本来就没有）}"
+          if [ -n "$MAKE_PATH" ]; then
+            MAKE_DIR=$(dirname "$MAKE_PATH")
+            NEWPATH=$(printf '%s' "$PATH" | tr ':' '\n' \
+                      | grep -vxF "$MAKE_DIR" | paste -sd: -)
+            echo "PATH=$NEWPATH" >> "$GITHUB_ENV"
+            echo "已从 PATH 摘掉：$MAKE_DIR"
           fi
+          # 断言放在下一步——本步的 PATH 变更要下一步才生效。
+
+      - name: 断言 verify 真的走了 run.py
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          # 让被测代码自己回答「现在走哪条路」，而不是从日志里猜。
+          python3 -c "
+          import shutil, sys
+          ok = shutil.which('make') is None
+          print('has_make =', not ok)
+          sys.exit(0 if ok else 1)
+          "
 
       - name: 跑技能自己的闸门
         run: python3 scripts/verify_skill.py
