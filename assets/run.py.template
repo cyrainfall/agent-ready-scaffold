@@ -39,6 +39,7 @@ import argparse
 import os
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -89,6 +90,30 @@ def parse(text: str) -> dict[str, tuple[list[str], list[str]]]:
     return targets
 
 
+VAR_RE = re.compile(r"^([A-Za-z_]\w*)\s*(?:\?=|:=|=)\s*(.*)$")
+
+
+def load_vars(text: str) -> dict[str, str]:
+    """Makefile 里的变量定义（`PY ?= python3` 这种）。
+
+    不读它就会出实测撞到的事：`$(PY) tools/approve.py` 展开成空串之后，
+    整行变成 ` tools/approve.py`，于是 run.py 把脚本自己当可执行文件去跑，
+    报 `Permission denied: 'tools/approve.py'`——而真正的原因是「变量没读到」。
+    报错完全指不到根因，正是这个技能反对的那种报错。
+
+    只认最朴素的三种赋值（`=`, `:=`, `?=`），不做递归展开。
+    骨架里的变量就这一种形状；更复杂的该装 make。
+    """
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith("\t") or line.lstrip().startswith("#"):
+            continue
+        m = VAR_RE.match(line)
+        if m:
+            out.setdefault(m.group(1), m.group(2).strip())
+    return out
+
+
 def load() -> dict[str, tuple[list[str], list[str]]]:
     if not MAKEFILE.is_file():
         raise SystemExit(f"✗ 找不到 {MAKEFILE} —— run.py 靠它拿目标定义，"
@@ -135,7 +160,9 @@ def rewrite_recursion(cmd: str) -> str:
 
 
 
-def run_target(name: str, targets, variables: dict[str, str], seen: set[str]) -> int:
+def run_target(name: str, targets, variables: dict[str, str], seen: set[str],
+               makefile_vars: dict[str, str] | None = None) -> int:
+    makefile_vars = makefile_vars or {}
     if name in seen:
         return 0                      # 防依赖环；make 自己也会只跑一次
     if name not in targets:
@@ -150,7 +177,7 @@ def run_target(name: str, targets, variables: dict[str, str], seen: set[str]) ->
     seen.add(name)
     for dep in deps:
         if dep in targets:
-            code = run_target(dep, targets, variables, seen)
+            code = run_target(dep, targets, variables, seen, makefile_vars)
             if code != 0:
                 return code
 
@@ -163,47 +190,112 @@ def run_target(name: str, targets, variables: dict[str, str], seen: set[str]) ->
         # 变量替换：$(NAME) / ${NAME}
         def sub(m: re.Match) -> str:
             key = m.group(1)
-            return variables.get(key, "")
+            # 命令行给的优先（make X=y 覆盖 Makefile 里的定义），否则用 Makefile 的
+            return variables.get(key, makefile_vars.get(key, ""))
         cmd = re.sub(r"\$[({]([A-Za-z_]\w*)[)}]", sub, cmd)
         # make 递归调用 → 转成对 run.py 自己的调用，保持同一套目标定义
         cmd = rewrite_recursion(cmd)
         if not silent:
             print(f"  $ {cmd}", flush=True)
-        # 命令体里有 `||`、`&&`、`@test -n` 这类 POSIX 语法，必须交给 sh/bash。
-        # 怎么调见 _shell_argv 的注释——那里记着三个只有真机才暴露的坑。
-        p = subprocess.run(_shell_argv(cmd), cwd=ROOT)
-        if p.returncode != 0:
-            return p.returncode
+        # 不交给 shell：见 _run_line 的注释——赌「机器上有 sh」在 CI 上翻过车。
+        code = _run_line(cmd)
+        if code != 0:
+            return code
     return 0
 
 
-def _shell_argv(cmd: str) -> list[str]:
-    """把一条命令包成「用哪个 shell、怎么调用」的 argv。
+def _run_line(cmd: str) -> int:
+    """执行一条命令体，返回退出码。
 
-    这段是踩了三轮才对的，每一步都是真机报错逼出来的，记下来免得下一个人重踩：
+    ## 为什么不是「交给 shell」
 
-      1. 硬编码 `C:\\Program Files\\Git\\bin\\bash.exe` 传 `executable=` → 报
-         `No such file or directory`。原因是 MSYS 运行时对带空格的路径再做一次
-         POSIX 转换，把它切成 `/c/Program: Files\\...`。错误信息完全看不出是空格。
-      2. 改用 8.3 短路径 `C:\\PROGRA~1\\...` → 报 `/c: /c: Is a directory`。
-         短路径躲开了空格，但没躲开转换。
-      3. 用 `shell=True` 不指定 executable → Windows 上落到 cmd.exe，
-         `@test -n` 这种 POSIX 语法直接语法错。
+    最直觉的做法是 `[sh, "-c", cmd]`。它在我的 Mac 和那台 Windows 上都跑通了，
+    但一到 GitHub 的 windows-2022 runner 上就挂：那里 PATH 里没有 `sh`
+    （runner 的 PATH 形状和普通 Windows 机器不同），于是退回 cmd.exe，
+    而 `@test -n` 这种 POSIX 语法在 cmd 里直接语法错。
 
-    正确的形状是**列表形式显式调 sh**：`[sh, "-c", cmd]`。
-    `shell=True` 在 Windows 上会给 shell 传 `/c <cmd>`，而 MSYS 的 sh 把 `/c`
-    当成 C: 盘挂载点；显式写 `-c` 就没有这个歧义。
+    **这才是跨平台真正的教训：不要赌某台机器上有什么。**
+    所以这里不找 shell，而是把这份骨架实际用到的两条 POSIX 构造
+    在 Python 里实现掉：
+
+        echo "..."                    → print
+        test -n "$(X)" || ( …; exit N) → 判空，空则执行括号里的部分
+
+    骨架之外的新命令如果用了别的 shell 语法，这里会**明说不会**，
+    而不是猜着执行——猜错的执行比不执行危险得多。
+
+    ## 判不了
+
+    完整 shell 语义。要写复杂命令体，就该装个 make（`winget install ezwinports.make`）
+    或把逻辑挪进 Python 脚本——那本来就是更该放的位置。
     """
-    import shutil
+    # 用 `&&` / `||` 把一行拆成「必须成功的段」和「失败才跑的段」。
+    # 骨架里只有 `A || B` 这一种形状，B 通常是 (echo …; exit N)。
+    m = re.match(r"^test\s+-n\s+(?P<q>[\"'])(?P<val>.*?)(?P=q)\s*\|\|\s*(?P<rest>.+)$", cmd.strip())
+    if m:
+        value = m.group("val").strip()
+        if value:
+            return 0                      # 非空：|| 后面不执行
+        return _run_group(m.group("rest"))  # 空：执行 || 后面的部分
 
-    if os.name == "nt":
-        # Git for Windows 自带 sh；没有就退回 cmd（至少简单命令能跑）
-        for name in ("sh.exe", "bash.exe", "sh", "bash"):
-            found = shutil.which(name)
-            if found:
-                return [found, "-c", cmd]
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", cmd]
-    return [shutil.which("bash") or "/bin/sh", "-c", cmd]
+    m = re.match(r"^echo\s+(?P<q>[\"'])(?P<val>.*?)(?P=q)$", cmd.strip())
+    if m:
+        print(m.group("val"))
+        return 0
+
+    if "test -n" in cmd or "||" in cmd or "&&" in cmd:
+        raise SystemExit(
+            f"✗ tools/run.py 看不懂这条命令：{cmd}\n"
+            f"  它只实现了骨架实际用到的 echo 与 `test -n … || (…)`。\n"
+            f"  要么装一个 make（winget install ezwinports.make），"
+            f"要么把这段逻辑挪进 Python 脚本——那本来就是更该放的位置。")
+
+    # 普通命令：直接执行，不经过 shell（避免引号/转义在不同平台上解释不同）
+    argv = shlex.split(cmd, posix=(os.name != "nt"))
+    argv = _resolve_python(argv)
+    p = subprocess.run(argv, cwd=ROOT)
+    return p.returncode
+
+
+def _resolve_python(argv: list[str]) -> list[str]:
+    """把 argv 里的 `python3` / `python` / `py` 换成**当前这个解释器**的路径。
+
+    Windows 上实测撞到的：Makefile 写 `PY ?= python3`，而 `python3` 在那台机器上
+    是个 94 字节的 bash 脚本（`#!/usr/bin/env bash` + exec python.exe）。
+    MSYS 里 `which python3` 找得到它，但 Windows 的 CreateProcess 不认 shebang，
+    直接返回 9009「找不到命令」——报错里一个字都没提 python，看起来像命令写错了。
+
+    更根本的是：**我们已经在 Python 里了，为什么还要靠 PATH 去猜一个 python？**
+    用 sys.executable 是唯一没有歧义的答案，顺带保证子进程和父进程是同一个解释器
+    （否则 Windows 上会出现两个不同版本的 Python 混跑，症状极难查）。
+    """
+    if not argv:
+        return argv
+    if Path(argv[0]).name.lower() in ("python", "python3", "python.exe", "python3.exe", "py", "py.exe"):
+        return [sys.executable, *argv[1:]]
+    return argv
+
+
+def _run_group(body: str) -> int:
+    """执行 `(echo …; exit N)` 这种分组，返回其中显式 exit 的码（默认 0）。"""
+    body = body.strip()
+    if body.startswith("(") and body.endswith(")"):
+        body = body[1:-1]
+    code = 0
+    for part in body.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"^exit\s+(\d+)$", part)
+        if m:
+            code = int(m.group(1))
+            continue
+        m = re.match(r"^echo\s+(?P<q>[\"'])(?P<val>.*?)(?P=q)$", part)
+        if m:
+            print(m.group("val"))
+            continue
+        _run_line(part)
+    return code
 
 
 def main() -> int:
@@ -246,7 +338,8 @@ def main() -> int:
             k, v = a.split("=", 1)
             variables[k] = v
 
-    return run_target(args.target, targets, variables, set())
+    return run_target(args.target, targets, variables, set(),
+                      load_vars(MAKEFILE.read_text(encoding="utf-8")))
 
 
 if __name__ == "__main__":
