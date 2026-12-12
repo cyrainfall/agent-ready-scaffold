@@ -18,17 +18,23 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # 固定 runner 版本，不用 ubuntu-latest：这个仓库的属性之一是「装出来的项目在
+    # 老 Python 上也成立」，而 ubuntu-latest 会悄悄换大版本。实测代价——2026-12-12
+    # ubuntu-latest 已是 26.04，setup-python 没有它的 3.9 构建，3.9 那条腿直接红在
+    # 「装 Python」这一步，根本没跑到验证。锁 24.04 才有 3.9.13 的 linux-24.04 构建。
+    # 升级这条时要先确认 setup-python 对新 runner 有没有你矩阵里最老的 Python。
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        # 模板是 Python3 + make 写的；两端各测一个，避免只在本机版本上成立。
+        # 模板是 Python3 + make 写的。3.9 是 SKILL.md 里写明的下限（本机 macOS 自带的
+        # 就是 3.9.6），3.12 是当前的常规版本；两端各测一个，避免只在本机版本上成立。
         python-version: ['3.9', '3.12']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 设置 Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
