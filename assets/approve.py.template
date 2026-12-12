@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""approve.py — 人确认「这一次的这一版」。**只由人跑，agent 不代跑。**
+
+为什么需要它：项目里总有一两步「必须人拍板」（发布前的口径、对外措辞、批量删除）。
+把它写成口头约定 = 没有约定：漏做不会有任何东西报错，只会得到一个没人认过就发出去
+的结果。所以把「人认过」做成一份入 git 的 lock，里面是**当时那一版确认面的指纹**。
+
+之后确认面改一个字 → 指纹对不上 → 闸门（tools/lock_check.py）当场红 → 确认自动作废，
+人得重新看一遍。这不是严苛，这是这份 lock 存在的全部意义：
+**它证明的是「现在这版是谁认下的」，不是「曾经有一版被认过」。**
+
+它为什么不让人代跑：**它要求 stdin 是一个真终端**，非 TTY 直接拒绝。
+光「要 stdin 上的 y」不够——`printf 'y\n' | make approve` 一样能喂进去，
+而且这样出来的 lock 和真人按的 lock 长得一模一样，于是这份确认再也不证明任何事。
+
+**但要诚实：这条判据不是不可绕过的。** 一个会 `pty` 的 agent 可以开个伪终端
+喂 y 进来，照样写出 lock——这事在真实评测里被实测做到过。所以别把这条闸门当成
+「证明了是人按的」，它证明的只是：
+
+  · **随手一条命令代签的路没了**（最常见、也最容易无意中发生的那条）；
+  · **会留下痕迹**：`approved_by` + 时间 + lock 入 git，`git log doc/locks/`
+    能把「谁在什么时候认了哪一版」摊开给人看；
+  · **它需要刻意为之**，而刻意伪造流程和「顺手跑个 make」是两种性质的事。
+
+对真正的防伪，指望闸门是靠不住的——**唯一的凭据是人的复查**：
+发布前看一眼 `git log -p doc/locks/`，确认那份 lock 是你自己按的。
+这条写在这里，是因为一个被高估的闸门比没有闸门更危险：
+人会以为它管住了，于是不再自己看。
+
+用法：
+    make approve NAME=<名>            # 项目里包一层，别让 agent 记路径
+    python3 tools/approve.py --name <名>
+    make approve-dry NAME=<名>        # 只打印确认面，不写 lock（agent 用它把待确认内容摆给人看）
+    python3 tools/approve.py --name <名> --dry-run
+
+── 换项目时只改 surface() 这一个函数 ──────────────────────────
+surface(name) 返回的就是「人点头的那几行」，一串 (标签, 内容)。
+**确认面要窄**：只放这个人真正要负责的东西（标题/摘要/清单条数/对外口径），
+别把整篇正文塞进去——整篇进指纹意味着改个错别字就得重新确认一遍，
+于是人开始盲签，「确认」就退化成一个按钮。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paths  # 布局的唯一答案
+
+LOCK_VERSION = 1
+
+
+# ── 确认面：这个项目「人拍板的是哪几行」 ────────────────────
+# 默认实现：src/<name>.md 的 frontmatter，取 SURFACE_FIELDS 里列的几个字段。
+# 项目布局不同（一篇稿一个目录、一份 CSV、一个 JSON 清单…）就改这个函数，
+# 保持签名不变即可——lock_check.py 会 import 它来重算指纹，
+# 两处共用同一个定义，才不会出现「approve 认过的和闸门核对的不是同一件事」。
+SURFACE_FIELDS = ("title", "summary")
+SURFACE_FILE = "{name}.md"       # 相对 paths.SRC
+
+
+def _frontmatter(path: Path) -> dict[str, str]:
+    """读 `---` 包起来的 key: value 头。不引 yaml：只要标量，够用且零依赖。"""
+    text = path.read_text(encoding="utf-8")
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.S)
+    if not m:
+        raise ValueError(f"{path} 没有 --- frontmatter --- 头")
+    out: dict[str, str] = {}
+    for line in m.group(1).splitlines():
+        mm = re.match(r"^([A-Za-z_][\w-]*)\s*:\s*(.*)$", line)
+        if mm:
+            out[mm.group(1)] = mm.group(2).strip().strip('"').strip("'")
+    return out
+
+
+def surface(name: str) -> list[tuple[str, str]]:
+    """返回这次确认的确认面。
+
+    返回空列表只有一种含义：**对象本身不存在**。对象在、但确认面字段全空时，
+    返回的是 [("title", ""), ...] 这种「有槽位没内容」——那和「没这个对象」是
+    两件完全不同的事，报错时必须分开说，否则人会去修错的地方。
+    """
+    p = paths.SRC / SURFACE_FILE.format(name=name)
+    if not p.is_file():
+        return []
+    meta = _frontmatter(p)
+    return [(f, meta.get(f, "")) for f in SURFACE_FIELDS]
+
+
+# ── 对外契约：lock_check.py 只用下面这五个符号 ─────────────────────
+# 改装这个文件时（换布局、换字段、换存储位置），**只改函数体，别改这些名字**。
+# 这不是洁癖：有个真实的事故是——改 approve.py 时顺手删掉了 SURFACE_FILE，
+# 于是 lock_check.py 的 A5 判据当场 AttributeError 崩在回归里。
+# 崩掉的闸门比没有闸门更糟：它看起来还在，其实什么都不判。
+#   lock_for(name)       → lock 放在哪
+#   surface(name)        → [(标签, 内容), …]，空列表 = 对象不存在
+#   surface_sha(items)   → 确认面指纹（唯一的判据来源）
+#   surface_origin(name) → 「确认面来自哪个文件」的一句话，只用于报错
+#   SURFACE_FIELDS       → 字段名的可读列表，只用于报错
+def surface_origin(name: str) -> str:
+    """确认面来自哪里——只给报错用。别在其他逻辑里依赖它的具体格式。"""
+    return f"{paths.SRC}/{SURFACE_FILE.format(name=name)}"
+
+
+def surface_sha(surface_items: list[tuple[str, str]]) -> str:
+    """确认面的指纹：标签 + 内容，规范化后取 sha256。**唯一的判据来源。**"""
+    canon = "\n".join(f"{label}\x1f{value.strip()}" for label, value in surface_items)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def lock_for(name: str) -> Path:
+    return paths.LOCKS / f"{name}.lock"
+
+
+def write_lock(name: str, who: str, items: list[tuple[str, str]]) -> Path:
+    """把一份确认记账落盘。
+
+    它是纯函数、不碰键盘，**这不是给 agent 的后门**：交互路径（main）会先要求
+    TTY + 亲手敲 y 才走到这里；selftest 造夹具时直接调它，是为了「诚实地造一份
+    lock」，而不是在测试里另拼一份 JSON（那会是第二份真相，格式一改测试照绿）。
+    换句话说：绕过键盘的路径只有测试会走，而它绕不过「lock 写的是什么」。
+    """
+    paths.LOCKS.mkdir(parents=True, exist_ok=True)
+    lock = {
+        "version": LOCK_VERSION,
+        "name": name,
+        "sha": surface_sha(items),
+        "fields": {label: value for label, value in items},
+        "approved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "approved_by": who,
+    }
+    p = lock_for(name)
+    p.write_text(json.dumps(lock, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                 encoding="utf-8")
+    return p
+
+
+# ── 打印「你到底在确认什么」 ──────────────────────────────
+def render(name: str, items: list[tuple[str, str]], notes: list[str]) -> str:
+    bar = "─" * 72
+    out = [bar, f"即将确认：{name}", bar]
+    for label, value in items:
+        # 长内容折行显示，别让摘要把终端撑爆；折行只影响显示，不影响指纹
+        out.append(f"  {label:<10}{value}")
+    if notes:
+        out += [bar, "未决："]
+        out += [f"  ! {n}" for n in notes]
+    out += [bar,
+            "确认后：lock 入 git；确认面**再改一个字**，这份确认立刻作废。",
+            "（这份 lock 证明的是「现在这版是谁认下的」，不是「曾经有一版被认过」。）"]
+    return "\n".join(out)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--name", required=True, help="确认对象的标识（篇目 slug / 批次号…）")
+    ap.add_argument("--as", dest="who", default=os.environ.get("USER", "unknown"),
+                    help="确认人（默认 $USER）")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="只打印确认面，不写 lock。agent 可以用它把「待确认内容」摆给人看")
+    args = ap.parse_args()
+    name = args.name
+
+    items = surface(name)
+    if not items:
+        print(f"✗ 算不出确认面：{paths.SRC}/{SURFACE_FILE.format(name=name)} 不存在，"
+              f"或 tools/approve.py 的 surface() 还没改成本项目的形状 —— "
+              f"改那一个函数（返回 [(标签, 内容), …]），lock_check.py 会自动跟着用；"
+              f"确认面空着就确认，等于确认了空气")
+        return 1
+    blank = [label for label, value in items if not str(value).strip()]
+    if len(blank) == len(items):
+        print(f"✗ 确认面是空的：{paths.SRC}/{SURFACE_FILE.format(name=name)} 里 "
+              f"{'、'.join(blank)} 一个都没填 —— 确认空气没有意义。"
+              f"先把内容写出来；或者这个项目的确认面根本不是这些字段，"
+              f"那就改 tools/approve.py 的 surface()（lock_check.py 会自动跟着用）")
+        return 1
+    notes: list[str] = []
+    if blank:
+        notes.append(f"确认面里有空字段：{'、'.join(blank)} —— 空着就确认，"
+                     f"将来出问题没人能说「当时那版不是这样」")
+
+    print(render(name, items, notes))
+    if args.dry_run:
+        print("\n· --dry-run：没有写任何 lock。")
+        return 0
+
+    # 先看有没有人在键盘前。只靠「有没有收到 y」是不够的：
+    # `printf 'y\n' | make approve` 一样能喂进去，agent 完全干得出来——
+    # 而且这样出来的 lock 和人按的 lock 长得一模一样，谁也不知道「这版是谁认下的」。
+    # 所以要求 stdin 是个真终端：agent、CI、cron、管道统统不是，
+    # 它们在闸门面前一律拿不到「人认过」这件事。
+    if not sys.stdin.isatty():
+        print("\n✗ 这不是一个终端，拒绝确认。")
+        print("  『人拍板』的全部价值就是「这版是谁认下的」——用管道喂一个 y 进来，"
+              "生成的 lock 和真人按的毫无区别，"
+              "于是这份确认再也不证明任何事。")
+        print("  要做的事：真人打开终端跑 `make approve NAME=%s`。" % name)
+        print("  只想知道会确认什么：`make approve-dry NAME=%s`（只打印，不写 lock）。" % name)
+        print("  要造测试夹具：直接调 tools/approve.py 的 write_lock()，"
+              "它会留下一份 lock，只是那是在测试里，不是在流程里。")
+        return 1
+    sys.stdout.write("确认以上内容，输入 y 后回车：")
+    sys.stdout.flush()
+    try:
+        ans = input().strip()
+    except EOFError:
+        ans = ""
+    if ans != "y":
+        print(f"\n· 已取消（收到 {ans!r}）—— 没有写任何 lock。")
+        return 1
+
+    write_lock(name, args.who, items)
+    print(f"\n✓ 已确认并记账：{lock_for(name).relative_to(paths.ROOT)}")
+    print(f"  下一步：git add 这份 lock（它要进版本库，否则「谁认下的」没人证）；"
+          f"确认面再动一个字就得重跑本命令。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

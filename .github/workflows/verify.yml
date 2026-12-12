@@ -1,0 +1,39 @@
+name: verify-skill
+
+# 这个仓库的全部价值在于「它装出来的项目是可靠的」。所以每次 push / PR 都跑一遍
+# scripts/verify_skill.py —— 它是这个技能自己的闸门：装得出来、装出来是绿的、
+# 注入真实故障后闸门确实在拦、还原后仍能回到绿。
+#
+# 不加「只在改脚本时跑」的路径过滤：模板改一个字符也能让装出来的项目变红，
+# 而路径过滤的失效方式是静默的（少跑一次，没人知道）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 模板是 Python3 + make 写的；两端各测一个，避免只在本机版本上成立。
+        python-version: ['3.9', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 设置 Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 确认 make 可用（模板的挂载点是 make）
+        run: make --version | head -1
+
+      - name: 跑技能自己的闸门
+        run: python3 scripts/verify_skill.py

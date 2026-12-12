@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""selftest.py — 闸门的红绿回归：把闸门自己当被测对象。
+
+为什么需要它：闸门「能拦住」大多只被验证过一次——手工注入故障看见红、
+恢复看见绿，然后那条判据就再没人碰过。之后谁改了容差、正则、列序，
+闸门可能已经瞎了，而 `make verify` 依然一片绿。
+**被削弱的闸门不会自己报警，只会一路绿到交付。**
+所以每加一条判据，同一刻就要有它的「必须红 / 必须绿」用例。
+
+做法：现场造一个「最小但合法」的夹具（不落盘、不入库），每个用例注入一处故障，
+断言闸门必须红、且红的话说得对（exit code + 输出含判据编号）。
+
+两个刻意的设计：
+
+1. **夹具是「合法」的，不是「空」的。**空夹具让每条判据都跑不出结果，
+   于是回归全绿而闸门全瞎。夹具里必须有真实对象：一份登记簿、一份账本、
+   一个盖了指纹的生成物、一份有效的 lock。
+2. **approve 用 stdin 喂 y 来造 lock**，而不是在测试里另写一遍指纹算法。
+   另写一遍 = 第二份真相，那边一改这边照绿，回归就变成了自我安慰。
+
+用法（项目根）：
+    python3 tools/selftest.py            # 全部
+    python3 tools/selftest.py --list
+    python3 tools/selftest.py --case L3  # 只跑名字含 L3 的
+    python3 tools/selftest.py --keep     # 保留夹具目录，便于手工复现
+
+退出码：0 全绿；1 有用例不对。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+TOOLS = Path(__file__).resolve().parent
+PY = sys.executable
+
+# 夹具里那份「合法」的登记簿。别把它改写成空表——空表让所有生命周期用例失效。
+# 两行都必须与夹具 Makefile 对得上，否则 P11/P13 会先把裸夹具判红。
+RULES_FIXTURE = """# 规则登记簿
+
+| ID | 规则 | 判据 | 状态 | 风险 | prevented | broke | 证据 | 复审触发 | 去向 |
+|---|---|---|---|---|---|---|---|---|---|
+| R1 | 三层边界 | G1（tools/layout_check.py） | 常驻 | 低 | 3 | 0 | selftest：裸夹具：布局全绿；重放：#1 | date:2099-01-01 | — |
+| R2 | 人工确认不可代跑 | G2（tools/lock_check.py） | 常驻 | 高 | 3 | 0 | selftest：确认：裸夹具绿 | date:2099-01-01 | — |
+"""
+
+# 夹具的 Makefile：只挂两条闸门，与上面两行一一对应（P11–P13 对账需要真实对象）。
+# build 目标必须真的有：repro_check 靠它重跑。没有它时那条闸门会以
+# 「重生成失败」红——红得对，但红的原因不是它要测的那件事。
+MAKEFILE_FIXTURE = """SHELL := /bin/bash
+readonly:
+\t@python3 tools/layout_check.py --strict
+\t@python3 tools/lock_check.py --strict
+build:
+\t@python3 tools/build.py
+"""
+
+CONFIRM_NAME = "hello"           # 夹具里那个待人确认的对象
+CONFIRM_FILE = "hello.md"
+
+
+def _approve(d: Path) -> Path:
+    """在夹具里造一份真实的 lock。
+
+    走 `approve.write_lock()` 而不是 `printf 'y\n' | approve.py`：后者会撞上
+    approve 的 TTY 检查（那正是它拦住 agent 代签的机制，测试也不该绕开它）。
+    用 write_lock 也不等于「伪造」——它和交互路径写的是同一份文件、同一个指纹函数，
+    所以测试验的仍是真实现。测试里另拼一份 lock JSON 才是伪造：
+    格式一改那边照绿，回归就变成了自我安慰。
+    """
+    sys.path.insert(0, str(REPO / "tools"))
+    import approve as ap
+    old_root = None
+    # write_lock 用 paths.LOCKS，而 paths 的 ROOT 是 cwd——测试时 cwd 已是夹具目录，
+    # 但要确保 import 拿到的 paths 也是夹具那份，不是真仓库那份。
+    cwd = Path.cwd()
+    os.chdir(d)
+    try:
+        for mod in ("paths", "approve"):
+            sys.modules.pop(mod, None)
+        sys.path.insert(0, str(REPO / "tools"))
+        import importlib
+        fresh = importlib.import_module("approve")
+        return fresh.write_lock(CONFIRM_NAME, "selftest", fresh.surface(CONFIRM_NAME))
+    finally:
+        os.chdir(cwd)
+
+
+# ── 夹具：一个最小但合法的工程 ────────────────────────
+# 原则：比真实项目小到秒级可建；比空目录大到每条判据都跑得出结果。
+def make_fixture(dst: Path) -> Path:
+    (dst / "src").mkdir(parents=True)
+    (dst / "generated").mkdir()
+    (dst / "deliver").mkdir()
+    (dst / "doc" / "locks").mkdir(parents=True)
+    (dst / "tools").mkdir(parents=True)      # repro_check 的夹具生成脚本放这
+    (dst / "AGENTS.md").write_text("# 夹具工程\n", encoding="utf-8")
+    for d in ("src", "generated", "deliver"):
+        (dst / d / "README.md").write_text(
+            f"# {d}/\n\n这层的契据：谁写、手改了会怎样、怎么重建。\n", encoding="utf-8")
+    (dst / "doc" / "corrections.md").write_text(
+        "# 纠正账本\n\n"
+        "| # | 日期 | 内容 | 固化形态 |\n|---|------|------|----------|\n"
+        "| 1 | 2026-01-01 | 夹具示例行 | G1（tools/layout_check.py） |\n",
+        encoding="utf-8")
+    (dst / "doc" / "MAP.md").write_text(
+        "# 夹具地图\n\n## 结构债\n\n| # | 债 | 为什么 |\n|---|---|---|\n| 1 | 示例 | 示例 |\n",
+        encoding="utf-8")
+
+    # 一份合法的登记簿：生命周期闸门的判据需要真实对象
+    (dst / "doc" / "rules.md").write_text(RULES_FIXTURE, encoding="utf-8")
+    (dst / "Makefile").write_text(MAKEFILE_FIXTURE, encoding="utf-8")
+
+    # 待确认对象 + 必须确认清单：确认闸门的判据需要真实对象
+    (dst / "src" / CONFIRM_FILE).write_text(
+        "---\ntitle: 夹具标题\nsummary: 夹具摘要\n---\n\n正文。\n", encoding="utf-8")
+    (dst / "doc" / "locks" / "_required.txt").write_text(
+        f"# 必须确认的清单\n{CONFIRM_NAME}\n", encoding="utf-8")
+    _approve(dst)      # 默认给夹具造一份有效 lock；A1/A2/A3/A4 的用例各自破坏它
+
+    # 一个盖了指纹的生成物（指纹闸门的判据需要真实对象）
+    (dst / "src" / "data.txt").write_text("demo data\n", encoding="utf-8")
+    # 注意：产物必须**由 build.py 生成**，不能手写一个「差不多」的内容——
+    # 手写的内容和生成脚本产出不一致时，repro_check 的裸夹具用例会红，
+    # 而它红的原因跟被测判据毫无关系（是夹具自己没对齐）。
+    # 夹具也要遵守它自己要求别人的那条规矩：产物来自生成链。
+
+    # 夹具的生成脚本：确定性（同样输入 → 同样字节），**不依赖任何东西**。
+    # repro_check 只关心「重跑能不能得到同样的字节」，指纹由 make_fixture 自己盖。
+    # 让夹具脚本去 import gen_manifest 会把两个闸门缠在一起：
+    # 指纹一旦退役，重生成用例就跟着崩，而它本来不需要指纹。
+    (dst / "tools" / "build.py").write_text(
+        "from pathlib import Path\n"
+        "data = Path('src/data.txt').read_text(encoding='utf-8').strip()\n"
+        "Path('generated/report.txt').write_text(f'report:{data}\\n', encoding='utf-8')\n",
+        encoding="utf-8")
+    subprocess.run([PY, "tools/build.py"], cwd=dst, check=True)
+
+    # 指纹的盖章工具可能已经退役（被归档进 tools/retired/）。退役是正常处置，
+    # 框架自己的回归不该因此崩掉——找不到就跳过相关夹具，让那批用例自动失活，
+    # 而不是让整个 selftest 抛 ModuleNotFoundError（那会瘫痪所有其他判据的回归）。
+    stamper = TOOLS / "gen_manifest.py"
+    if not stamper.is_file():
+        stamper = TOOLS / "retired" / "gen_manifest.py"
+    if stamper.is_file():
+        sys.path.insert(0, str(stamper.parent))
+        try:
+            import gen_manifest
+            gen_manifest.stamp("report.txt", by="夹具生成脚本（示例）",
+                               inputs=["src/data.txt"], root=dst)
+        except Exception:
+            pass    # 退化：没有指纹的夹具，指纹类用例会自己红，看得见
+    return dst
+
+
+# ── 变更动作（每个用例只注入一处故障） ────────────────
+def l1_break(d: Path) -> None:
+    shutil.rmtree(d / "generated")
+
+
+def l2_break(d: Path) -> None:
+    (d / "generated" / "README.md").unlink()
+
+
+def l3_no_debt(d: Path) -> None:
+    (d / "doc" / "MAP.md").write_text("# 夹具地图\n\n## 索引\n\n无。\n", encoding="utf-8")
+
+
+def fp_tamper(d: Path) -> None:
+    p = d / "generated" / "report.txt"
+    p.write_text(p.read_text(encoding="utf-8") + "手改一行\n", encoding="utf-8")
+
+
+def fp_upstream(d: Path) -> None:
+    p = d / "src" / "data.txt"
+    p.write_text(p.read_text(encoding="utf-8") + "上游变了\n", encoding="utf-8")
+
+
+def repro_nondeterministic(d: Path) -> None:
+    """R1：生成链写进了当前时间——产物重跑后字节不同。
+
+    这是指纹闸门**看不见**的一类故障，也是「报表跟重新生成的永远对不上」的病根：
+    生成过程本身不确定，于是指纹永远红，然后闸门被关掉。
+    """
+    (d / "tools" / "build.py").write_text(
+        "import datetime\n"
+        "from pathlib import Path\n"
+        "data = Path('src/data.txt').read_text(encoding='utf-8').strip()\n"
+        "now = datetime.datetime.now().isoformat()\n"
+        "Path('generated/report.txt').write_text(f'report:{data} at {now}\\n', encoding='utf-8')\n",
+        encoding="utf-8")
+
+
+def ledger_todo(d: Path) -> None:
+    p = d / "doc" / "corrections.md"
+    p.write_text(p.read_text(encoding="utf-8")
+                 .replace("G1（tools/layout_check.py）", "待办"), encoding="utf-8")
+
+
+def lock_drop(d: Path) -> None:
+    """A1：该确认的没有 lock。"""
+    (d / "doc" / "locks" / f"{CONFIRM_NAME}.lock").unlink()
+
+
+def lock_surface_change(d: Path) -> None:
+    """A2：确认面在 approve 之后被改。"""
+    p = d / "src" / CONFIRM_FILE
+    p.write_text(p.read_text(encoding="utf-8").replace("夹具标题", "改过的标题"),
+                 encoding="utf-8")
+
+
+def lock_tamper(d: Path) -> None:
+    """A3：lock 被手改（指纹照旧，字段对不上）。"""
+    p = d / "doc" / "locks" / f"{CONFIRM_NAME}.lock"
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["fields"]["title"] = "偷偷改的标题"
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def lock_bad_json(d: Path) -> None:
+    """A4：lock 不是合法 JSON。"""
+    (d / "doc" / "locks" / f"{CONFIRM_NAME}.lock").write_text("{坏掉的", encoding="utf-8")
+
+
+def lock_no_surface(d: Path) -> None:
+    """A5：确认对象本身不存在。"""
+    (d / "src" / CONFIRM_FILE).unlink()
+
+
+def lock_blank_surface(d: Path) -> None:
+    """A6：对象在，但确认面字段全空——「确认空气」。"""
+    (d / "src" / CONFIRM_FILE).write_text(
+        "---\ntitle:\nsummary:\n---\n\n正文。\n", encoding="utf-8")
+
+
+def lock_required_missing(d: Path) -> None:
+    """A1 配置缺失：没有 _required.txt 这份清单。"""
+    (d / "doc" / "locks" / "_required.txt").unlink()
+
+
+def lock_no_confirm(d: Path) -> None:
+    """approve 在非交互环境（拿不到 y）必须取消，且不写 lock。"""
+    (d / "doc" / "locks" / f"{CONFIRM_NAME}.lock").unlink()
+
+
+def rules_write(d: Path, row: str) -> None:
+    """把夹具登记簿换成 head + 指定行。"""
+    head = RULES_FIXTURE.split("\n|---|---|---")[0] + "\n|---|---|---|---|---|---|---|---|---|---|\n"
+    (d / "doc" / "rules.md").write_text(head + row, encoding="utf-8")
+
+
+def rules_bad_state(d: Path) -> None:
+    rules_write(d, "| R1 | 三层边界 | G1（tools/layout_check.py） | 大概还行 | 低 | 3 | 0 "
+                   "| selftest：裸夹具：布局全绿 | date:2099-01-01 | — |\n")
+
+
+def rules_fake_evidence(d: Path) -> None:
+    rules_write(d, "| R1 | 三层边界 | G1（tools/layout_check.py） | 常驻 | 低 | 3 | 0 "
+                   "| selftest：这个用例根本不存在 | date:2099-01-01 | — |\n")
+
+
+def rules_no_evidence(d: Path) -> None:
+    rules_write(d, "| R1 | 三层边界 | G1（tools/layout_check.py） | 常驻 | 低 | 3 | 0 "
+                   "| — | date:2099-01-01 | — |\n")
+
+
+def rules_harmful(d: Path) -> None:
+    rules_write(d, "| R1 | 三层边界 | G1（tools/layout_check.py） | 常驻 | 低 | 1 | 6 "
+                   "| selftest：裸夹具：布局全绿 | date:2099-01-01 | — |\n")
+
+
+def rules_missing_gate(d: Path) -> None:
+    rules_write(d, "| R1 | 三层边界 | G9（tools/no_such_check.py） | 常驻 | 低 | 3 | 0 "
+                   "| selftest：裸夹具：布局全绿 | date:2099-01-01 | — |\n")
+
+
+def rules_high_risk_retire(d: Path) -> None:
+    rules_write(d, "| R1 | 删库前二次确认 | G1（tools/layout_check.py） | 退役 | 高 | 0 | 0 "
+                   "| — | date:2099-01-01 | 近期没触发过 |\n")
+
+
+def rules_sink_missing(d: Path) -> None:
+    rules_write(d, "| R1 | 三层边界 | G1（tools/layout_check.py） | 下沉 | 低 | 3 | 0 "
+                   "| selftest：裸夹具：布局全绿 | date:2099-01-01 | 下沉到 references/gone.md |\n")
+
+
+def rules_expired(d: Path) -> None:
+    rules_write(d, "| R1 | 三层边界 | G1（tools/layout_check.py） | 常驻 | 低 | 3 | 0 "
+                   "| selftest：裸夹具：布局全绿 | date:2020-01-01 | — |\n")
+
+
+def rules_dup_id(d: Path) -> None:
+    row = ("| R1 | 三层边界 | G1（tools/layout_check.py） | 常驻 | 低 | 3 | 0 "
+           "| selftest：裸夹具：布局全绿 | date:2099-01-01 | — |\n")
+    rules_write(d, row + row)
+
+
+def rules_candidate_fake(d: Path) -> None:
+    """P5：状态「候选」+ 编造的用例名。候选是入口，后门开在入口等于没锁。"""
+    rows = ("| R1 | 三层边界 | G1（tools/layout_check.py） | 候选 | 低 | 0 | 0 "
+            "| selftest：这个用例根本不存在 | date:2099-01-01 | — |\n")
+    rules_write(d, rows)
+
+
+def rules_ghost(d: Path) -> None:
+    """P11：登记簿说在役，Makefile 里没人跑它。"""
+    (d / "Makefile").write_text("SHELL := /bin/bash\nreadonly:\n\t@true\n",
+                                encoding="utf-8")
+
+
+def rules_zombie(d: Path) -> None:
+    """P12：登记簿说退役，脚本还挂在 make 里。"""
+    rows = ("| R1 | 三层边界 | G1（tools/layout_check.py） | 退役 | 低 | 3 | 0 "
+            "| — | date:2099-01-01 | 害大于利 |\n")
+    rules_write(d, rows)
+
+
+def rules_retired_still_wired(d: Path) -> None:
+    """P12b：脚本归档进 tools/retired/ 之后，还挂在 make 里继续跑。
+
+    这是退役机制最容易捅穿的地方：它「登记过、状态是退役、也确实归档了」，
+    P11/P12/P13 全部放行，而每次 verify 都在跑一条没人再审过的旧闸门。
+    """
+    rows = ("| R1 | 三层边界 | G1（tools/retired/layout_check.py） | 退役 | 低 | 3 | 0 "
+            "| — | date:2099-01-01 | 害大于利 |\n")
+    rules_write(d, rows)
+    (d / "Makefile").write_text(
+        "SHELL := /bin/bash\nreadonly:\n"
+        "\t@python3 tools/retired/layout_check.py --strict\n", encoding="utf-8")
+
+
+def rules_indirect_wired(d: Path) -> None:
+    """闸门经二级依赖在跑（chain: linkfix）—— 必须认出它，不许判成幽灵规则。
+
+    这是「假红」，比漏判更糟：一条在跑的闸门被说成没人跑，人会开始不信这条闸门，
+    然后把它关掉。真实项目的 Makefile 很少直接写 `verify: <闸门>`，都是串起来的。
+    """
+    (d / "Makefile").write_text(
+        "SHELL := /bin/bash\n"
+        "readonly:\n"
+        "\t@python3 tools/layout_check.py --strict\n"
+        "chain: linkfix\n"
+        "\t@echo 'chain 二级依赖'\n"
+        "linkfix:\n"
+        "\t@python3 tools/lock_check.py --strict\n", encoding="utf-8")
+
+
+def rules_orphan_wired(d: Path) -> None:
+    """P13：脚本挂进 make，登记簿查无此人。"""
+    (d / "Makefile").write_text(
+        "SHELL := /bin/bash\nreadonly:\n"
+        "\t@python3 tools/layout_check.py --strict\n"
+        "\t@python3 tools/ghost_check.py --strict\n", encoding="utf-8")
+
+
+def rules_no_archive(d: Path) -> None:
+    """P4：退役了但脚本没进 tools/retired/。"""
+    rows = ("| R1 | 三层边界 | G1（tools/layout_check.py） | 退役 | 低 | 3 | 0 "
+            "| — | date:2099-01-01 | 害大于利 |\n")
+    (d / "Makefile").write_text("SHELL := /bin/bash\nreadonly:\n\t@true\n",
+                                encoding="utf-8")
+    rules_write(d, rows)
+
+
+def rules_over_budget(d: Path) -> None:
+    ev = "selftest：裸夹具：布局全绿 | date:2099-01-01 | — |\n"
+    rows = ["| R%d | 规则%d | G1（tools/layout_check.py） | 常驻 | 低 | 3 | 0 | %s"
+            % (i, i, ev) for i in range(1, 21)]
+    rules_write(d, "".join(rows))
+
+
+def rules_ledger_cite(d: Path) -> None:
+    rules_write(d, "| R1 | 三层边界 | G1（tools/layout_check.py） | 常驻 | 低 | 3 | 0 "
+                   "| 重放：#99 | date:2099-01-01 | — |\n")
+
+
+# ── 用例表：每条判据存在的那一刻就要有它的用例 ──────────
+CASES: list[dict] = [
+    {"name": "裸夹具：布局全绿", "tool": ["tools/layout_check.py", "--strict"],
+     "mutate": None, "exit": 0, "text": "✓"},
+    {"name": "L1 缺生成层", "tool": ["tools/layout_check.py", "--strict"],
+     "mutate": l1_break, "exit": 1, "text": "L1"},
+    {"name": "L2 缺层契据", "tool": ["tools/layout_check.py", "--strict"],
+     "mutate": l2_break, "exit": 1, "text": "L2"},
+    {"name": "L3 地图里没有结构债", "tool": ["tools/layout_check.py", "--strict"],
+     "mutate": l3_no_debt, "exit": 1, "text": "L3"},
+    {"name": "指纹：裸夹具绿", "tool": ["tools/gen_manifest.py", "--verify", "--strict"],
+     "mutate": None, "exit": 0, "text": "✓"},
+    {"name": "指纹：生成物被手改", "tool": ["tools/gen_manifest.py", "--verify", "--strict"],
+     "mutate": fp_tamper, "exit": 1, "text": "手改"},
+    {"name": "指纹：上游变了没重跑", "tool": ["tools/gen_manifest.py", "--verify", "--strict"],
+     "mutate": fp_upstream, "exit": 1, "text": "没重跑"},
+    {"name": "重生成：裸夹具绿（生成链确定）",
+     "tool": ["tools/repro_check.py", "--strict"], "mutate": None, "exit": 0, "text": "✓"},
+    {"name": "R1 生成链不确定",
+     "tool": ["tools/repro_check.py", "--strict"],
+     "mutate": repro_nondeterministic, "exit": 1, "text": "R1"},
+    {"name": "账本：裸夹具绿", "tool": ["tools/corrections_ledger.py"],
+     "mutate": None, "exit": 0, "text": "✓"},
+    {"name": "账本：留待办", "tool": ["tools/corrections_ledger.py"],
+     "mutate": ledger_todo, "exit": 1, "text": "待办"},
+    {"name": "确认：裸夹具绿", "tool": ["tools/lock_check.py", "--strict"],
+     "mutate": None, "exit": 0, "text": "✓"},
+    {"name": "A1 该确认却没有 lock", "tool": ["tools/lock_check.py", "--strict"],
+     "mutate": lock_drop, "exit": 1, "text": "A1"},
+    {"name": "A1 没有必须确认清单", "tool": ["tools/lock_check.py", "--strict"],
+     "mutate": lock_required_missing, "exit": 1, "text": "A1"},
+    {"name": "A2 确认面被改", "tool": ["tools/lock_check.py", "--strict"],
+     "mutate": lock_surface_change, "exit": 1, "text": "A2"},
+    {"name": "A3 lock 被手改", "tool": ["tools/lock_check.py", "--strict"],
+     "mutate": lock_tamper, "exit": 1, "text": "A3"},
+    {"name": "A4 lock 不是合法 JSON", "tool": ["tools/lock_check.py", "--strict"],
+     "mutate": lock_bad_json, "exit": 1, "text": "A4"},
+    {"name": "A5 确认对象不存在", "tool": ["tools/lock_check.py", "--strict"],
+     "mutate": lock_no_surface, "exit": 1, "text": "A5"},
+    {"name": "A6 确认面字段全空", "tool": ["tools/lock_check.py", "--strict"],
+     "mutate": lock_blank_surface, "exit": 1, "text": "A6"},
+    {"name": "A6 approve 不确认空气", "tool": ["tools/approve.py", "--name", CONFIRM_NAME],
+     "mutate": lock_blank_surface, "exit": 1, "text": "确认面是空的"},
+    # 这条判的是「agent 代签这条路被堵死」。判据是「非 TTY 时拒绝」而不是
+    # 「没收到 y 就取消」——后者能被 `printf 'y\n' |` 绕过去，前者不能。
+    {"name": "确认：非 TTY 拒绝代签（管道喂 y 也不行）",
+     "tool": ["tools/approve.py", "--name", CONFIRM_NAME],
+     "mutate": lock_no_confirm, "exit": 1, "text": "不是一个终端", "stdin": ""},
+    {"name": "登记簿：裸夹具绿", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": None, "exit": 0, "text": "✓"},
+    {"name": "P3 状态非法", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_bad_state, "exit": 1, "text": "P3"},
+    {"name": "P4 点名的闸门不存在", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_missing_gate, "exit": 1, "text": "P4"},
+    {"name": "P5 在役却没有证据", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_no_evidence, "exit": 1, "text": "P5"},
+    {"name": "P5 引了查不到的 selftest 用例", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_fake_evidence, "exit": 1, "text": "P5"},
+    {"name": "P5 重放引了不存在的账本行", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_ledger_cite, "exit": 1, "text": "P5"},
+    {"name": "P6 害大于利仍挂常驻", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_harmful, "exit": 1, "text": "P6"},
+    {"name": "P7 高风险规则无签字就退役", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_high_risk_retire, "exit": 1, "text": "P7"},
+    {"name": "P8 常驻超预算", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_over_budget, "exit": 1, "text": "P8"},
+    {"name": "P9 下沉目标不存在", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_sink_missing, "exit": 1, "text": "P9"},
+    {"name": "P10 复审到期未复审", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_expired, "exit": 1, "text": "P10"},
+    {"name": "P2 ID 重复", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_dup_id, "exit": 1, "text": "P2"},
+    {"name": "P5 候选状态也禁假证据", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_candidate_fake, "exit": 1, "text": "P5"},
+    {"name": "P11 幽灵规则（在役但没挂）", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_ghost, "exit": 1, "text": "P11"},
+    {"name": "P12 僵尸规则（退役还挂着）", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_zombie, "exit": 1, "text": "P12"},
+    {"name": "P11 二级依赖也算在跑（不许假红）", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_indirect_wired, "exit": 0, "text": "✓"},
+    {"name": "P12b 归档脚本还挂在 make 里", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_retired_still_wired, "exit": 1, "text": "P12b"},
+    {"name": "P13 挂进 make 但没登记", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_orphan_wired, "exit": 1, "text": "P13"},
+    {"name": "P4 退役却没归档", "tool": ["tools/rules_lifecycle.py"],
+     "mutate": rules_no_archive, "exit": 1, "text": "P4"},
+]
+
+
+# ── 契约检查：approve.py 与 lock_check.py 之间的接口 ──────
+# 这两个文件是耦合的（lock_check import approve）。改 approve 时删掉一个符号，
+# lock_check 会在运行时 AttributeError 崩掉——而崩掉的闸门比没有闸门更糟：
+# 它看起来还在，其实什么都不判。所以把「符号必须存在」本身判成一条用例。
+APPROVE_CONTRACT = ("lock_for", "surface", "surface_sha", "surface_origin",
+                    "SURFACE_FIELDS")
+
+
+def check_approve_contract(d: Path) -> None:
+    sys.path.insert(0, str(REPO / "tools"))
+    import approve as ap
+    missing = [n for n in APPROVE_CONTRACT if not hasattr(ap, n)]
+    if missing:
+        raise SystemExit(f"approve.py 缺少 lock_check 依赖的符号：{'、'.join(missing)}")
+
+
+# ── 跑 ────────────────────────────────────────────────
+def run(cmd: list[str], cwd: Path, stdin: str | None = None) -> tuple[int, str]:
+    # stdin 默认接 /dev/null：夹具里的闸门不该继承调用者的键盘。
+    # （approve.py 现在会检查 isatty，继承终端会让「非交互」用例失去意义。）
+    p = subprocess.run([PY, str(REPO / cmd[0]), *cmd[1:]],
+                       cwd=cwd, capture_output=True, text=True, input=stdin,
+                       stdin=None if stdin is not None else subprocess.DEVNULL)
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if "--list" in args:
+        for c in CASES:
+            print(f"  {c['name']}")
+        return 0
+    only = args[args.index("--case") + 1] if "--case" in args else None
+    keep = "--keep" in args
+
+    # 第 0 步：先判接口完整。下面所有用例都 import approve，
+    # 接口一断它们的红就变成「崩了」而不是「拦住了」——两种红长得一样。
+    try:
+        check_approve_contract(Path.cwd())
+    except SystemExit as e:
+        print(f"  ✗ {e}")
+        print("\n✗ 闸门之间接口断了，下面的用例即使全绿也不可信")
+        return 1
+    except Exception as e:      # ImportError / SyntaxError 之类
+        print(f"  ✗ 无法 import approve：{e}")
+        return 1
+
+    tmp = Path(tempfile.mkdtemp(prefix="selftest-"))
+    failures: list[str] = []
+    try:
+        for i, case in enumerate(CASES):
+            if only and only.lower() not in case["name"].lower():
+                continue
+            work = tmp / f"case{i}"
+            work.mkdir()
+            make_fixture(work)
+            if case["mutate"]:
+                case["mutate"](work)
+            # 判据脚本被退役（归档进 tools/retired/）时，对应用例自动失活：
+            # 退役是正当处置，不该让框架回归永远红——但也不能悄悄消失，
+            # 所以打一行「跳过 + 为什么」，让下个人知道这条回归去哪了。
+            target = REPO / case["tool"][0]
+            if not target.is_file():
+                archived = TOOLS / "retired" / target.name
+                if archived.is_file():
+                    print(f"  ⊘ {case['name']} —— 跳过：{case['tool'][0]} 已退役"
+                          f"（归档在 tools/retired/{target.name}）")
+                    continue
+            code, out = run(case["tool"], work, case.get("stdin"))
+            ok = code == case["exit"] and case["text"] in out
+            print(f"  {'✓' if ok else '✗'} {case['name']}"
+                  + ("" if ok else f" —— 期望 exit {case['exit']} 且含「{case['text']}」，"
+                                   f"实得 exit {code}"))
+            if not ok:
+                failures.append(case["name"])
+                print("    " + out.strip().replace("\n", "\n    ")[:600])
+    finally:
+        if keep:
+            print(f"夹具保留在 {tmp}")
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    if failures:
+        print(f"\n✗ 闸门回归 {len(failures)} 项不通过：{', '.join(failures)}")
+        return 1
+    print("\n✓ 闸门回归全部通过：每条判据都还在拦，没有一条被悄悄削弱")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""layout_check.py — 布局与层契据闸门（L1–L3）。第一条闸门的范本。
+
+为什么它是第一条：路径散在 N 个脚本的字面量里时，改一次布局要 grep 全仓，
+漏一处就是「脚本写去新位置、闸门读旧位置，两边都说自己是对的」。
+布局收敛到 paths.py 之后，「东西在哪」只有一个答案；这条闸门保证它不漂。
+
+L3 单列一条：`doc/MAP.md` 必须在，且有一节「结构债」。这一条的判据弱得可疑
+（只核有没有那一节），但它拦的不是内容，是**遗忘**——债不明写，下个 agent
+就把债当既定模式照抄，一周后全仓都是债。
+
+它判不了：
+  · 内容对不对。它只判「东西在不在它声明的层里、层有没有契据、地图有没有把债写下来」。
+  · 结构债写得诚不诚实。写了「暂无」也能过——这一条只能靠人看。
+
+用法：
+    python3 tools/layout_check.py            # 报告
+    python3 tools/layout_check.py --strict   # 任一失败返回 1（接进 make readonly）
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paths  # 布局的唯一答案
+
+
+def check() -> list[str]:
+    errs: list[str] = []
+    # L1 三层目录各就各位
+    for label, d in (("源", paths.SRC), ("生成", paths.GEN), ("交付", paths.DELIVER)):
+        if not d.is_dir():
+            errs.append(f"L1 目录边界：{label}层 {d.name}/ 不存在 —— "
+                        f"要么 mkdir 补上，要么改 tools/paths.py；"
+                        f"别在别的脚本里写路径字面量绕过")
+    # L2 层契据：每层一份 README，写清「谁写、手改了会怎样、怎么重建」
+    for label, d in (("源", paths.SRC), ("生成", paths.GEN), ("交付", paths.DELIVER)):
+        if d.is_dir() and not (d / "README.md").is_file():
+            errs.append(f"L2 层契据：{d.name}/README.md 缺失 —— 补一份，"
+                        f"写清这层谁写、手改了会怎样、怎么重建；"
+                        f"没有契据的层，下个 agent 就把手改当合法操作")
+    # L3 地图与结构债
+    if not paths.MAP.is_file():
+        errs.append(f"L3 结构债：{paths.MAP.relative_to(paths.ROOT)} 不存在 —— "
+                    f"照 assets/MAP.md 建一份；三节的目的是让「现在哪一块是凑合的」"
+                    f"有地方可写。债不明写，下个 agent 就把债当模式照抄")
+    else:
+        text = paths.MAP.read_text(encoding="utf-8")
+        if "结构债" not in text:
+            errs.append(f"L3 结构债：{paths.MAP.relative_to(paths.ROOT)} 里没有"
+                        f"「结构债」一节 —— 加一节，一条一行写清「债是什么 / 现在为什么"
+                        f"这样 / 代价 / 还债触发条件」；没有债就写「暂无」，别让它消失，"
+                        f"下个 agent 会拿缺失当许可证")
+    return errs
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--strict", action="store_true", help="有失败即返回 1")
+    args = ap.parse_args()
+    errs = check()
+    if errs:
+        print("\n".join(errs))
+        return 1 if args.strict else 0
+    print("✓ 布局成立（源 / 生成 / 交付 各就各位，契据齐全，结构债已明写）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

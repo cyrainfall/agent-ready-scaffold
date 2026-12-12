@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""rules_lifecycle.py — 规则登记簿的元闸门。判据只有一条：「每条规则的生命状态都有据可查」。
+
+为什么需要它：把规则从散文压成 checker 之后，还剩一个洞——**没有任何东西追问
+「这条闸门今天还值得占着每次执行的维护成本与上下文吗」**。规则的沉淀机制默认
+只进不出：每条闸门都是某次踩坑的产物，踩坑越勤闸门越多，而没有一条退役通道。
+一年之后 make verify 里挂着一堆永不触发（neutral）、频繁误报（broke）、
+已被更精确规则取代（superseded）的旧闸门，谁都不敢删——因为没人记得它当初在拦什么。
+
+登记簿（doc/rules.md）把「这条规则该不该留」从审美判断变成数据问题。
+这条闸门保证那份数据不是编的：状态有法定值、常驻必须有证据、证据必须指得到实物、
+害大于利的不许留在常驻、退役的高风险规则必须有人的签字、常驻条数受预算约束。
+另外它顺手解决了「确定性重放」没有语料的问题——`doc/corrections.md` 里
+每一行历史纠正，天然就是这条规则的重放用例，`重放：#7` 直接指过去。
+
+最后一条（P11–P13）是双向对账，也是「只进不出」真正的根源：
+加一条闸门只是写个脚本挂进 make，谁都会；让一条闸门退休要证明它没用，谁都不敢。
+于是脚本会悄悄挂进来（登记簿查无此人）、悄悄留在 make 里（登记簿说退了它还在跑）。
+**账实不符时，没人说得清真正在拦的到底是哪几条——「敢不敢删」的正解在这里。**
+
+它判不了（诚实边界）：
+  · 证据是否真实。它只核对「selftest：X」这个名字真的存在、`重放：#7` 那行真的在，
+    不核对那次注入是否真的证明了这条规则在拦什么。造假的账本它看不出来。
+  · 该有哪些规则。它不判断你的规则池缺不缺一条——那是领域访谈的事。
+  · broke 是不是被低估。误报往往表现为「有人忍了」而不是一条记录；
+    闸门只能核对你记下的数字，不能替你观测。
+  · 模型换代。`复审触发： model-change` 是给人看的提醒，机器不知道模型换了。
+  · 该去哪一层。它只知道「挂着的必须登记、登记了的必须跟 make 一致」，
+    不知道某条规则其实更该写进 references 而不是当闸门。
+
+用法：
+    python3 tools/rules_lifecycle.py                 # 接进 make verify-all
+    python3 tools/rules_lifecycle.py --budget 8      # 收紧常驻层预算
+    python3 tools/rules_lifecycle.py --wiring readonly,chain,advise   # 对账的档位
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path.cwd()
+sys.path.insert(0, str(HERE))
+import paths  # 布局的唯一答案：登记簿与账本在哪，不在这份脚本里写死
+
+REGISTRY = paths.RULES
+LEDGER = paths.LEDGER
+SELFTEST = HERE / "selftest.py"
+MAKEFILE = ROOT / "Makefile"
+ARCHIVE = HERE / "retired"      # 退役脚本的归档地：删掉=把「当初拦什么」一起删了
+
+STATES = ("候选", "试用", "常驻", "下沉", "退役候选", "退役")
+RISKS = ("低", "中", "高")
+# 证据的种类：每次引用都要说清它是哪一类证据，含糊的「已验证」不算
+EVIDENCE_KINDS = ("selftest", "重放", "人工", "观测")
+REQUIRED_COLS = ["ID", "规则", "判据", "状态", "风险", "prevented", "broke",
+                 "证据", "复审触发", "去向"]
+
+# 状态 → 它在 make 里应该处于哪一档。刻意是保守的：
+# 「退役候选」还在阻断档里继续拦，因为「还没拍板」不等于「已经不拦了」。
+IN_SERVICE = ("候选", "试用", "常驻", "退役候选")
+OUT_OF_SERVICE = ("退役", "下沉")
+
+DEFAULT_BUDGET = 12          # 常驻层条数上限：晋升必须置换，不能无成本追加
+REVIEW_GRACE = timedelta(days=30)   # 复审日过了 30 天没复审，从提醒升级为阻断
+
+ROW_RE = re.compile(r"^\|(.+)\|\s*$")
+CELL_SPLIT = re.compile(r"(?<!\\)\|")
+ID_RE = re.compile(r"^R\d+$")
+GATE_RE = re.compile(r"tools/([\w./-]+\.py)")
+CITE_RE = re.compile(r"#(\d+)")
+LEDGER_ROW_RE = re.compile(r"^\|\s*(\d+)\s*\|")
+SELFTEST_CASE_RE = re.compile(r'"name":\s*"([^"]+)"')
+EVIDENCE_ITEM_RE = re.compile(r"^(selftest|重放|人工|观测)：\s*(\S.*)$")
+
+
+def cells(line: str) -> list[str]:
+    m = ROW_RE.match(line)
+    return [c.strip() for c in CELL_SPLIT.split(m.group(1))] if m else []
+
+
+def parse_registry(text: str) -> tuple[list[dict], list[str]]:
+    """返回 (行列表, 错误)。表头按名字定位列，允许人调整列序。"""
+    errs: list[str] = []
+    rows: list[dict] = []
+    header: list[str] | None = None
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.lstrip().startswith("|"):
+            continue
+        c = cells(line)
+        if header is None:
+            if "ID" in c and "状态" in c:
+                header = c
+            continue
+        if set("".join(c)) <= set("-: "):      # 分隔行
+            continue
+        if len(c) != len(header):
+            errs.append(f"✗ 登记簿第{lineno}行有 {len(c)} 列，表头是 {len(header)} 列 —— "
+                        f"补全或删掉多余的那列；表格里的裸 | 要转义成 \\|")
+            continue
+        rows.append(dict(zip(header, c)))
+    if header is None:
+        return [], [f"✗ P1 登记簿找不到表头 —— doc/rules.md 里要有一行 "
+                    f"`| ID | 规则 | 判据 | 状态 | 风险 | ... |`（照 assets/rules.md 模板抄）"]
+    missing = [c for c in REQUIRED_COLS if c not in header]
+    if missing:
+        errs.append(f"✗ P1 登记簿缺列：{'、'.join(missing)} —— "
+                    f"照 assets/rules.md 模板补齐；缺的列里一定有「状态」或「证据」时，"
+                    f"这条闸门就退化成了一张好看的清单")
+    return rows, errs
+
+
+def ledger_rows() -> set[str]:
+    if not LEDGER.is_file():
+        return set()
+    return {m.group(1) for m in map(LEDGER_ROW_RE.match,
+                                    LEDGER.read_text(encoding="utf-8").splitlines()) if m}
+
+
+def selftest_names() -> set[str]:
+    if not SELFTEST.is_file():
+        return set()
+    return set(SELFTEST_CASE_RE.findall(SELFTEST.read_text(encoding="utf-8")))
+
+
+def make_targets(text: str) -> dict[str, str]:
+    """把 Makefile 切成 {目标名: 该目标的命令体}。只为对账用，不解析变量。"""
+    out: dict[str, str] = {}
+    cur: str | None = None
+    for line in text.splitlines():
+        m = re.match(r"^([A-Za-z][\w-]*)\s*:(?!=)", line)
+        if m:
+            cur = m.group(1)
+            out.setdefault(cur, "")
+            out[cur] += line.split(":", 1)[1] + "\n"
+        elif cur and (line.startswith("\t") or line.startswith(" ")):
+            out[cur] += line + "\n"
+        elif not line.strip():
+            cur = None if not line.startswith("\t") else cur
+    return out
+
+
+def load_makefile() -> dict[str, str]:
+    if not MAKEFILE.is_file():
+        return {}
+    return make_targets(MAKEFILE.read_text(encoding="utf-8"))
+
+
+MAKE_BODY_RE = re.compile(r"^([A-Za-z][\w-]*)\s*:(?!=)\s*(.*)$")
+
+
+def target_deps(body: str) -> list[str]:
+    """一个目标的显式依赖：`chain: linkfix` 里的 linkfix。
+
+    这比看起来重要。真实项目里闸门很少直接写在 `verify:` 下面，通常是
+    `chain: check-format`、`verify: readonly chain` 这样串起来的。
+    只扫命令体就会把「确实在跑」的闸门判成幽灵规则——
+    一条**假红**比漏判更糟：它让人开始不信这条闸门，然后把它关掉。
+    """
+    head = body.split("\n", 1)[0]
+    return [d for d in head.split() if re.fullmatch(r"[A-Za-z][\w-]*", d)]
+
+
+def wired_in(targets: dict[str, str], tiers: list[str]) -> tuple[set[str], set[str]]:
+    """tiers 里每个目标的命令体（含 make 递归调用）中出现的 tools/xxx.py。
+
+    返回 (主干里的, tools/retired/ 里的) 两组。分两组是必要的：
+    归档目录里的脚本**按定义是退役的**，可它照样能被挂进 make 跑起来——
+    那种情况下脚本「登记过」「状态是退役」「也确实归档了」，P11/P12/P13
+    三条全部放行，而每次 verify 都在偷偷跑一条没人审过的旧闸门。
+    这一条漏了，整个退役机制就等于没生效。
+    """
+    seen: set[str] = set()
+    queue = [t for t in tiers if t in targets]
+    visited: set[str] = set()
+    while queue:
+        t = queue.pop()
+        if t in visited:
+            continue
+        visited.add(t)
+        body = targets.get(t, "")
+        seen |= set(re.findall(r"tools/([\w./-]+\.py)", body))
+        # ↑ 这个正则刻意不排除 retired/：归档脚本被挂回 make 正是要抓的东西
+        # 显式依赖（chain: linkfix）要顺着走；命令体里的 make 递归调用也走。
+        # 两处都不能漏：漏了会把在跑的闸门判成幽灵规则（假红）。
+        for dep in target_deps(body) + re.findall(
+                r"\bmake\s+([A-Za-z][\w-]*)", body):
+            if dep in targets and dep not in visited:
+                queue.append(dep)
+    archived_wired = {g.split("/", 1)[1] for g in seen if g.startswith("retired/")}
+    live_wired = {g for g in seen if not g.startswith("retired/")}
+    return live_wired, archived_wired
+
+
+def today() -> date:
+    return datetime.now().date()
+
+
+def check(budget: int, tiers: list[str] | None = None) -> list[str]:
+    if not REGISTRY.is_file():
+        return [f"✗ 登记簿不存在：{REGISTRY.name} 不在 {REGISTRY.parent} —— "
+                f"每条规则都要有出生地和死期，否则一年后没人敢删任何一条；"
+                f"照 assets/rules.md 建一份"]
+    rows, errs = parse_registry(REGISTRY.read_text(encoding="utf-8"))
+    if errs:
+        return errs
+    if not rows:
+        print("· 登记簿还是空的——第一条规则落地时，同一刻记它一行")
+        return []
+
+    ledger = ledger_rows()
+    cases = selftest_names()
+    seen: dict[str, dict] = {}
+    warnings: list[str] = []
+    residents: list[dict] = []
+    targets = load_makefile()
+    running, retired_running = (wired_in(targets, tiers or ["readonly", "chain"])
+                                if targets else (set(), set()))
+    declared: set[str] = set()      # 登记簿里点过名的闸门脚本
+
+    for r in rows:
+        rid = r["ID"].strip()
+        label = f"规则 {rid or '(无 ID)'}"
+        # ── P2 ID 唯一、编号合法 ─────────────────────────
+        if not ID_RE.match(rid):
+            errs.append(f"✗ P2 {label}：ID 要形如 R1 / R2（自增，永不复用）—— "
+                        f"ID 是复核时的句柄，复用了旧编号等于把旧证据挂到新规则上")
+            continue
+        if rid in seen:
+            errs.append(f"✗ P2 {label}：ID 重复 —— 给后来那条换一个新号；"
+                        f"同号两行时「这条规则的证据是哪条」就永久说不清了")
+            continue
+        seen[rid] = r
+
+        # ── P3 状态、风险只能从法定值里选 ────────────────
+        state, risk = r["状态"].strip(), r["风险"].strip()
+        if state not in STATES:
+            errs.append(f"✗ P3 {label}：状态 {state!r} 不是法定值 —— "
+                        f"只能是 {' / '.join(STATES)}；"
+                        f"写「大概还行」等于没状态，也就没法处置")
+            continue
+        if risk not in RISKS:
+            errs.append(f"✗ P3 {label}：风险 {risk!r} 不是法定值 —— 只能是 "
+                        f"{' / '.join(RISKS)}；高风险规则的退役要走人工确认")
+
+        # ── P4 判据要落得到实物 ─────────────────────────
+        gate = r["判据"].strip()
+        if not gate:
+            errs.append(f"✗ P4 {label}：判据空 —— 写 G<n>（tools/哪个脚本）或 "
+                        f"「文档：<落在哪，为什么机械判不了>」")
+        elif gate.startswith("文档"):
+            target = re.search(r"文档[：:]\s*(.+)$", gate)
+            if not target or not re.search(r"[\w./-]+\.\w+", target.group(1)):
+                errs.append(f"✗ P4 {label}：判据是文档档但没写落点 —— "
+                            f"写成「文档：doc/xxx.md（为什么判不了）」；"
+                            f"没落点的文档规则，下个 agent 找不到它也就不再遵守它")
+            else:
+                for rel in re.findall(r"(?:doc|src|deliver|references)/[\w./-]+\.\w+",
+                                      target.group(1)):
+                    if not (Path.cwd() / rel).is_file():
+                        errs.append(f"✗ P4 {label}：判据指向的 {rel} 不存在 —— "
+                                    f"文档档规则必须落在真实文件里，先建它再登记")
+        else:
+            named = GATE_RE.findall(gate)
+            if not named:
+                errs.append(f"✗ P4 {label}：判据 {gate!r} 既不是闸门也不是文档档 —— "
+                            f"写成 G<n>（tools/xxx.py）或「文档：…」")
+            for rel in named:
+                declared.add(rel)
+                if not (HERE / rel).is_file():
+                    errs.append(f"✗ P4 {label}：判据点名的 tools/{rel} 不存在 —— "
+                                f"闸门先落地，登记簿才准记；反过来就是一张假的合规表")
+                elif state in OUT_OF_SERVICE and rel.startswith("retired/"):
+                    pass      # 已归档：退出主干是正当处置
+                elif state in OUT_OF_SERVICE and not (ARCHIVE / Path(rel).name).is_file():
+                    errs.append(f"✗ P4 {label}：状态「{state}」但 tools/{rel} 没归档 —— "
+                                f"把它挪到 tools/retired/{Path(rel).name} 并把判据列改过去；"
+                                f"不归档就删，等于把「当初它在拦什么」一起删了——"
+                                f"下次遇到同一个坑，没人知道曾经拦过，于是重新发明一条更差的")
+                elif state in IN_SERVICE and rel.startswith("retired/"):
+                    errs.append(f"✗ P4 {label}：状态「{state}」但判据在 tools/retired/ 里 —— "
+                                f"归档的脚本没人跑；要么把它挪回 tools/ 挂上，"
+                                f"要么把状态改成退役/下沉")
+
+        # ── P5 在役（试用/常驻）必须有证据，证据必须指得到实物 ──
+        # 「候选」允许没证据（它还没被要求证明自己），但**一旦写了证据，就必须是真的**。
+        # 否则这里会留一个后门：状态填「候选」+ 编一个用例名，就绕过了整条证据链——
+        # 而「候选」正是所有新规则的入口，后门开在入口等于没锁。
+        evidence = r["证据"].strip()
+        if evidence in ("—", "-"):
+            evidence = ""
+        if state in ("试用", "常驻") and not evidence:
+            errs.append(f"✗ P5 {label}：状态「{state}」却没有证据 —— "
+                        f"写 selftest：<用例名> / 重放：#<账本行> / 人工：<谁哪天> / "
+                        f"观测：<观测到什么>；没有净收益证据的规则，"
+                        f"不许仅因「听起来正确」就占着常驻层")
+        if state in ("候选", "试用", "常驻") and evidence:
+            items = [i.strip() for i in re.split(r"[；;]", evidence) if i.strip()]
+            for item in items:
+                m = EVIDENCE_ITEM_RE.match(item)
+                if not m:
+                    errs.append(f"✗ P5 {label}：证据项 {item!r} 没写种类 —— "
+                                f"以 selftest/重放/人工/观测 之一开头；"
+                                f"说清证据是哪一类，才看得见它有多硬")
+                    continue
+                kind, body = m.groups()
+                if kind == "selftest":
+                    if not cases:
+                        errs.append(f"✗ P5 {label}：证据引了 selftest 用例，"
+                                    f"但 tools/selftest.py 里一条用例都没有 —— "
+                                    f"先给这条闸门补红绿用例")
+                    elif body.strip() not in cases:
+                        errs.append(f"✗ P5 {label}：证据引的 selftest 用例 "
+                                    f"{body.strip()!r} 不存在 —— "
+                                    f"要么在 tools/selftest.py 里补这个用例，"
+                                    f"要么改证据，别写一个查不到的用例名")
+                elif kind == "重放":
+                    for n in CITE_RE.findall(body):
+                        if n not in ledger:
+                            errs.append(f"✗ P5 {label}：重放引的账本第 {n} 行不存在 —— "
+                                        f"才能重放的前提是那条纠正真的记下来了；"
+                                        f"往 doc/corrections.md 补那一行，或删掉这条引用")
+
+        # ── P6 害大于利的规则不许赖在常驻层 ─────────────
+        try:
+            prevented = int(r["prevented"].strip() or 0)
+            broke = int(r["broke"].strip() or 0)
+        except ValueError:
+            errs.append(f"✗ P6 {label}：prevented / broke 要是整数（现在是 "
+                        f"{r['prevented']!r} / {r['broke']!r}）—— "
+                        f"计数是处置的依据，写「若干」就等于没计数")
+            prevented = broke = 0
+        if state == "常驻" and broke > prevented:
+            errs.append(f"✗ P6 {label}：broke {broke} > prevented {prevented}，还挂在常驻 —— "
+                        f"这条已经在净损害执行质量：先降为「退役候选」，"
+                        f"要么收窄条件重新试用，要么退役；"
+                        f"留着它的唯一理由只能是它拦的东西比它误伤的更贵——那就把理由写进去向")
+
+        # ── P7 低频高风险规则的保护：不许被计数器单独杀掉 ──
+        dest = r["去向"].strip()
+        if state == "退役" and risk == "高":
+            if not re.search(r"人工|复核|审批|签字|策略", dest + evidence):
+                errs.append(f"✗ P7 {label}：高风险规则退役却没有人签字的依据 —— "
+                            f"在去向里写「人工：<谁、哪天、为什么」；"
+                            f"「删前必须二次确认」这类规则的 prevented 永远接近 0，"
+                            f"因为它的价值就是从不触发，计数器单独判它等于判它死刑")
+
+        # ── P8 预算：晋升必须置换 ───────────────────────
+        if state == "常驻":
+            residents.append(r)
+
+        # ── P9 去向：下沉要有落点、退役要有依据、替代者要活着 ──
+        if state == "下沉":
+            m = re.search(r"下沉到\s*([\w./-]+\.\w+)", dest)
+            if not m:
+                errs.append(f"✗ P9 {label}：状态「下沉」但去向没写落点 —— "
+                            f"写「下沉到 references/xxx.md」；下沉是处置方式，"
+                            f"不是删除，但必须落到能按需加载的地方")
+            elif not (Path.cwd() / m.group(1)).is_file():
+                errs.append(f"✗ P9 {label}：下沉目标 {m.group(1)} 不存在 —— "
+                            f"先把条件性条款搬进那个文件，再改状态；"
+                            f"否则这条规则两头落空：既不在常驻层，也没在别处")
+        elif state in ("退役候选", "退役"):
+            if not dest or dest in ("—", "-", "待办"):
+                errs.append(f"✗ P9 {label}：状态「{state}」但去向空 —— "
+                            f"写清触发信号（害大于利 / 被 #Rn 取代 / 冗余合并 / "
+                            f"能力补丁的 remove-when 已满足 / 复审无净收益）")
+            for n in CITE_RE.findall(dest) if dest else []:
+                target = f"R{n}"
+                if target not in seen:
+                    errs.append(f"✗ P9 {label}：去向里被 #R{n} 取代，但登记簿没有 R{n} —— "
+                                f"替代者得先存在；先登记新规则，再退役旧规则")
+                elif seen[target]["状态"].strip() not in ("试用", "常驻", "下沉"):
+                    errs.append(f"✗ P9 {label}：取代它的 R{n} 自己也不是在役状态"
+                                f"（{seen[target]['状态'].strip()}）—— "
+                                f"别让一条规则被另一条同样不生效的规则取代，"
+                                f"那样只是换了个名字继续骗自己")
+
+        # ── P10 复审触发：到期不复审，提醒会变成阻断 ────
+        due = r["复审触发"].strip()
+        m = re.match(r"date[:：]\s*(\d{4}-\d{2}-\d{2})", due)
+        if m:
+            try:
+                when = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+            except ValueError:
+                errs.append(f"✗ P10 {label}：复审日期 {m.group(1)!r} 不是合法日期")
+            else:
+                if today() > when + REVIEW_GRACE:
+                    errs.append(f"✗ P10 {label}：复审日 {when} 已过 "
+                                f"{REVIEW_GRACE.days} 天以上还没复审 —— "
+                                f"跑一遍处置（保留 / 收窄 / 下沉 / 退役），"
+                                f"然后把复审触发推到下一个日期；"
+                                f"到期的规则比错规则更危险，因为它看起来仍然可信")
+                elif today() > when:
+                    warnings.append(f"· {label}：复审日 {when} 已过，该看它一眼了"
+                                    f"（过了 {REVIEW_GRACE.days} 天仍未复审就会阻断）")
+
+        # ── P11–P13 双向对账：登记簿跟 Makefile 必须说同一件事 ────
+        # 这是「只进不出」真正的根源。加闸门只是写个脚本挂进 make；删闸门要证明它没用。
+        # 于是脚本会悄悄挂进来（登记簿查无此人）、悄悄留着（登记簿说退了它还在跑）。
+        if targets:
+            live = [g for g in GATE_RE.findall(gate) if not g.startswith("retired/")]
+            here = {g for g in live if g in running}
+            if state in IN_SERVICE and live and not here:
+                errs.append(f"✗ P11 {label}：状态「{state}」但 "
+                            f"{'、'.join('tools/' + g for g in live)} 不在 make 的任何目标里 —— "
+                            f"这是一条幽灵规则：登记簿说它在拦，make 里根本没人跑它。"
+                            f"挂回去，或者把状态改成退役/下沉")
+            if state in OUT_OF_SERVICE and here:
+                errs.append(f"✗ P12 {label}：状态「{state}」但 "
+                            f"{'、'.join('tools/' + g for g in here)} 还挂在 make 里 —— "
+                            f"它仍在每次 verify 花时间、还可能误报，而账本说它已经出局。"
+                            f"把它从 make 里摘掉再改状态；账实不符时，"
+                            f"谁也不知道现在到底该信哪边")
+
+    # ── P8 常驻层预算 ─────────────────────────────────
+    if len(residents) > budget:
+        names = "、".join(r["ID"] for r in residents)
+        errs.append(f"✗ P8 常驻层超预算：{len(residents)} 条 > {budget} —— "
+                    f"在役的是 {names}。新规则晋升必须**置换**预算内贡献最低的那条"
+                    f"（看 prevented 与 broke）；把条件性的那条「下沉」到 references，"
+                    f"把重复的合并掉。无成本追加的规则池最后一定会烂——"
+                    f"这是这条闸门存在的全部理由")
+
+    # ── P12b 归档脚本不许还挂在 make 里 ────────────────
+    # 这是退役机制最容易被捅穿的地方：一个脚本挪进 tools/retired/ 之后，
+    # 它「登记过、状态是退役、也确实归档了」——P11/P12/P13 三条全部放行，
+    # 但它仍然被 make 每次跑。于是「退役」只发生在纸面上。
+    if retired_running:
+        errs.append(f"✗ P12b 这些脚本已经归档在 tools/retired/，却还挂在 make 里："
+                    f"{'、'.join('tools/retired/' + g for g in sorted(retired_running))} —— "
+                    f"归档的意思是「不再执行」，不是「换个目录继续跑」。"
+                    f"把它从 Makefile 的连接处摘掉（连注释掉的那行也删）；"
+                    f"否则每次 verify 都在悄悄跑一条没人再审过的旧闸门，"
+                    f"而登记簿说它早就出局了")
+
+    # ── P13 入口闸：挂进 make 的必须登记 ───────────────
+    # 「只进不出」最隐蔽的形态就在这里：脚本挂着但登记簿查无此人。
+    # 它意味着「这条规则从来没有被要求证明自己」，也就永远不会被审。
+    if targets:
+        orphans = sorted(g for g in running if g not in declared)
+        if orphans:
+            errs.append(f"✗ P13 这些脚本挂在 make 里，但登记簿查无此人："
+                        f"{'、'.join('tools/' + g for g in orphans)} —— "
+                        f"给它们各补一行（状态先填「候选」，证据指向能证明它拦过东西的用例或账本行），"
+                        f"否则这就是一条永远不会被复审的规则；"
+                        f"不想登记的，就别让它在 make 里跑")
+
+    print("\n".join(warnings))
+    return errs
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
+                    help=f"常驻层条数上限（默认 {DEFAULT_BUDGET}）")
+    ap.add_argument("--wiring", default="readonly,chain",
+                    help="对账时算作「在跑」的 make 档位，放 advisory 档的可写 "
+                         "readonly,chain,advise（默认 readonly,chain）")
+    args = ap.parse_args()
+    tiers = [t.strip() for t in args.wiring.split(",") if t.strip()]
+    errs = check(args.budget, tiers)
+    if errs:
+        print("\n".join(errs))
+        return 1
+    print(f"✓ 登记簿每一行都有据可查（状态合法、证据指得到实物、害不大于利、"
+          f"退役有人签字、下沉有落点；账实一致：挂着的都登记了，登记的都在正确的档上）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

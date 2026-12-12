@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""lock_check.py — 确认闸门：人的点头要么可核，要么等于没点。
+
+为什么它是骨架里最该存在的一条：项目里「必须人拍板」的那一步（发布前的口径、
+对外措辞、批量删除）一旦漏做，不会有任何东西报错——只会得到一个没人认过的结果。
+口头约定不报警，所以把它压成一份入 git 的 lock + 这条闸门。
+
+判据（前缀 L，和 layout_check 的 L1/L2 分处两个脚本，别混）：
+  A1 声明要确认的对象必须有 lock      —— 没人认过就出去了
+  A2 lock 的指纹必须等于当前确认面     —— 确认面改过，确认自动作废
+  A3 lock 里存的字段必须与当前一致     —— 指纹相同却不同文 = lock 被手改过
+  A4 lock 必须是合法 JSON 且字段齐全   —— 手改坏的 lock 不许当证据
+  A5 lock 指的对象必须存在             —— 指向虚空的确认，会让下个人以为这里真有过一版
+  A6 确认面不许是空的（对象在、字段全空）—— 「确认空气」也会留下一份看起来有效的 lock
+  A7 灰度：还没发布但 lock 有效 → 打一行提示，不进阻断档
+
+为什么 A7 刻意不阻断：草稿期先确认、后发布是合法顺序；在合法状态下开红灯，
+只会教人忽略红灯。
+
+它判不了，且不要假装判得了：
+  · 那次 approve 真的是本人按的 y 吗。它只核文件、字段、指纹；谁按的键机器不知道。
+    而且 approve 的 TTY 判据**可以被 pty 绕过**（实测过），所以别指望这一侧防伪。
+    唯一的凭据是人的复查：发布前看一眼 `git log -p doc/locks/`，认一认那是不是你自己按的。
+  · 确认面里的内容好不好。它只知道「被认过的那一版 == 现在这一版」。
+  · 技术上合规但内容仍不该发 —— 那是人的判断。
+
+「哪些对象必须确认」从 `doc/locks/_required.txt` 读（一行一个名字，# 开头是注释）。
+这份清单本身就是一处该被审的东西：新增一类必须确认的动作时往这里加一行；
+它若与实际流程脱节，闸门只会核对你写下的清单，不会提醒你漏了哪一类。
+
+用法：
+    python3 tools/lock_check.py            # 报告（带灰度提示）
+    python3 tools/lock_check.py --strict   # 有失败返回 1（进 make readonly）
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import paths                     # 布局的唯一答案
+import approve                   # 确认面的定义与指纹：两处共用，才不会有第二份真相
+# 只用 approve 的五个公开符号：lock_for / surface / surface_sha / surface_origin /
+# SURFACE_FIELDS。改装 approve.py 时只改函数体、别改这些名字——有个真实事故是
+# 删掉了 SURFACE_FILE，于是这条闸门当场 AttributeError 崩在回归里。
+# **崩掉的闸门比没有闸门更糟：它看起来还在，其实什么都不判。**
+
+REQUIRED_LOCK_FIELDS = ("version", "name", "sha", "fields", "approved_at")
+
+
+def required_names() -> tuple[list[str], str | None]:
+    """读「必须确认」清单。没有这份清单时返回空——那是配置缺失，不是绿。"""
+    p = paths.LOCKS / "_required.txt"
+    if not p.is_file():
+        return [], (f"✗ A1 没有 {p.relative_to(paths.ROOT)} —— 这份清单说「哪些东西必须"
+                    f"人点头」，没有它，这条闸门不知道该核谁，也就只能永远报绿。"
+                    f"建一份，一行一个名字（# 开头是注释）；一个都不需要就写一行 `# 无`")
+    names = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            names.append(line)
+    return names, None
+
+
+def load_lock(name: str) -> tuple[dict | None, str | None]:
+    p = approve.lock_for(name)
+    if not p.is_file():
+        return None, None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        return None, f"A4 {p.relative_to(paths.ROOT)} 不是合法 JSON（{e}）"
+    if not isinstance(data, dict):
+        return None, f"A4 {p.relative_to(paths.ROOT)} 顶层不是对象"
+    return data, None
+
+
+def check_one(name: str, notes: list[str]) -> list[str]:
+    errs: list[str] = []
+    rel = approve.lock_for(name).relative_to(paths.ROOT)
+    lock, bad = load_lock(name)
+    if bad:
+        return [f"✗ {bad} —— 别手改 lock；删掉它并由人重跑 "
+                f"`make approve NAME={name}`"]
+
+    items = approve.surface(name)
+    if not items:
+        errs.append(f"✗ A5 {name}：确认对象不存在（{approve.surface_origin(name)} "
+                    f"没找到）—— "
+                    f"清单里列了一个不存在的东西。删掉那一行，或者先把对象建出来；"
+                    f"对象不在时的「确认」是一份指向虚空的记录")
+        return errs
+    if all(not str(v).strip() for _, v in items):
+        errs.append(f"✗ A6 {name}：确认面字段全是空的 —— 对象在，但没什么可确认的。"
+                    f"先填内容；如果这个项目的确认面本来就不是 "
+                    f"{'、'.join(approve.SURFACE_FIELDS)}，改 tools/approve.py 的 "
+                    f"surface()（本闸门 import 它，会自动跟着变）")
+        return errs
+
+    if lock is None:
+        errs.append(f"✗ A1 {name}：doc/locks/_required.txt 说它必须确认，但没有 {rel} —— "
+                    f"由人跑 `make approve NAME={name}`；agent 不许代跑，"
+                    f"这份 lock 的全部价值就是「这版是谁认下的」")
+        return errs
+
+    missing = [k for k in REQUIRED_LOCK_FIELDS if k not in lock]
+    if missing:
+        errs.append(f"✗ A4 {rel} 缺字段 {'、'.join(missing)} —— 这不是 tools/approve.py "
+                    f"写的；删掉它由人重跑 `make approve NAME={name}`")
+        return errs
+
+    cur = approve.surface_sha(items)
+    if lock.get("sha") != cur:
+        errs.append(f"✗ A2 {name}：确认已作废 —— 确认面在 approve 之后被改过。"
+                    f"改稿让确认过期是设计而不是意外：要么撤回改动，"
+                    f"要么请人重跑 `make approve NAME={name}` 重新看一遍")
+        return errs
+
+    stored = lock.get("fields") or {}
+    drift = [label for label, value in items
+             if str((stored or {}).get(label, "")).strip() != str(value).strip()]
+    if drift:
+        errs.append(f"✗ A3 {name}：lock 里存的 {'、'.join(drift)} 与当前不一致"
+                    f"（指纹却相同 → lock 被手改过）—— 删掉 lock，由人重跑 "
+                    f"`make approve NAME={name}`")
+
+    notes.append(f"· {name}：已确认待发布（lock 有效）—— 走到发布那一步时它才是证据")
+    return errs
+
+
+def check() -> tuple[list[str], list[str]]:
+    errs: list[str] = []
+    notes: list[str] = []
+    names, cfg_err = required_names()
+    if cfg_err:
+        errs.append(cfg_err)
+    for name in names:
+        errs += check_one(name, notes)
+    # 反向：有 lock 却已不在清单里 —— 不报错（历史确认留着无妨），但要让人看见
+    if paths.LOCKS.is_dir():
+        for lk in sorted(paths.LOCKS.glob("*.lock")):
+            if lk.stem not in names:
+                notes.append(f"· {lk.stem}：有 lock 但不在 _required.txt 里 —— "
+                             f"要么把它加进清单，要么删掉过期确认（它现在没有任何东西在核）")
+    return errs, notes
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--strict", action="store_true")
+    args = ap.parse_args()
+    errs, notes = check()
+    if notes:
+        print("\n".join(notes))
+    if errs:
+        print("\n".join(errs))
+        return 1 if args.strict else 0
+    print("✓ 确认全部成立（该确认的都确认过，认的就是当前这一版）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

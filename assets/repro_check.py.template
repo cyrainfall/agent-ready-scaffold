@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""repro_check.py — 重生成一致性：重跑一遍生成链，跟磁盘上的产物逐字节比。
+
+## 为什么指纹（gen_manifest.py）不够
+
+指纹只记得「上次盖章时产物长什么样」。它抓得到**手改**，但抓不到这一种：
+
+    同事手改了产物 → 后来有人跑了一遍生成 → 手改被覆盖、指纹重新盖上、一切正常
+
+手改的那一版彻底没了，而没有任何东西报过错。指纹判的是「和上次盖章相比变没变」，
+这里判的是**「还能不能从源重建出一模一样的字节」**——两个问题，只有一个能抓住上面那种情况。
+
+它顺带治了「跟重新生成的永远对不上」的病根：那个病往往是**生成过程本身不确定**
+（报表里写了 `生成时间：<now>`、字典序不稳定的遍历、浮点格式随环境变）。
+那种项目里指纹永远红，然后闸门被关掉——这条闸门会当场把「不确定性」指出来，
+因为两次重跑的结果对不上。
+
+## 它判不了
+
+- **口径对不对**。它能一致地复现一个错误的数字。数字对不对要靠人看数（那是另一种闸门）。
+- **第一次生成之前**的东西。没有产物时它无事可判。
+
+## 代价与档位
+
+它要真的跑一遍生成链，所以放在 `chain` 档（生成/交付前跑一次），
+**不要**放进 `readonly`——慢闸门一定会被绕过，然后它就死了。
+
+## 用法
+
+    python3 tools/repro_check.py            # 报告：只打印差异
+    python3 tools/repro_check.py --strict   # 接进 make chain，有差异返回 1
+
+── 换项目时只改下面两个常量 ──────────────────────────────
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paths  # 布局的唯一答案
+
+# 怎么重跑生成链。默认走 make 的 build 目标；项目没有 make 就改成实际命令。
+BUILD_CMD = ["make", "build"]
+# 哪些目录算「产物」（相对项目根）。默认是生成层；有交付层的项目把交付层也加上，
+# 因为交付层同样应该能从源重建。
+OUTPUT_DIRS = ("generated",)
+
+# 比对时排除的文件。**指纹文件必须排除**：gen_manifest 每盖一次章都会写入
+# stamped_at（当前时间），于是它自己永远「重跑后字节不同」——
+# 这条闸门会把自己判红，然后被人当噪音关掉。
+# 判「产物能不能重建」，就该只看产物，不看记账。
+EXCLUDE = (".manifest.json",)
+
+
+def snapshot(roots: list[Path]) -> dict[str, bytes]:
+    """把产物目录读进内存：{相对路径: 字节}。"""
+    out: dict[str, bytes] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and p.name not in EXCLUDE:
+                out[str(p.relative_to(paths.ROOT))] = p.read_bytes()
+    return out
+
+
+def rebuild() -> tuple[bool, str]:
+    p = subprocess.run(BUILD_CMD, cwd=paths.ROOT, capture_output=True, text=True)
+    return p.returncode == 0, ((p.stdout or "") + (p.stderr or "")).strip()
+
+
+def _no_build_target(log: str) -> bool:
+    """make 报「没有这个目标」——区别于「目标存在但跑挂了」。"""
+    return bool(re.search(r"(No rule to make target|Nothing to be done)", log))
+
+
+def check() -> list[str]:
+    roots = [paths.ROOT / d for d in OUTPUT_DIRS]
+    before = snapshot(roots)
+    if not before:
+        print("· 还没有产物，跳过重生成比对（第一次生成之后再跑就有意义了）")
+        return []
+
+    ok, log = rebuild()
+    if not ok:
+        # 没有生成链是**合法**的初始状态（骨架刚装好时 build 还是注释掉的目标）。
+        # 这时候红会让新项目第一次 verify-all 就失败，而它什么都没做错——
+        # 于是人学会的第一件事是「ignore 这条」。
+        # 判据要能分清「还没生成链」和「生成链坏了」。
+        if _no_build_target(log):
+            print("· 还没有生成链（Makefile 里没有 build 目标），跳过重生成比对。"
+                  "第一个生成脚本落地时把这条接上")
+            return []
+        return [f"✗ R1 重生成失败：`{' '.join(BUILD_CMD)}` 返回非 0 —— "
+                f"先让生成链跑通再谈一致性。输出尾 5 行：\n    "
+                + "\n    ".join(log.splitlines()[-5:])]
+
+    after = snapshot(roots)
+    errs: list[str] = []
+    for rel in sorted(set(before) | set(after)):
+        if rel not in after:
+            errs.append(f"✗ R1 重生成后 {rel} 不见了 —— 生成链现在不产出它了。"
+                        f"要么是生成脚本改了，要么它本来就不该在产物目录里")
+        elif rel not in before:
+            errs.append(f"✗ R1 重生成后多出 {rel} —— 它在重跑之前不存在。"
+                        f"说明有人往产物目录里塞了东西，或者生成链依赖了上一轮的残留")
+        elif before[rel] != after[rel]:
+            errs.append(f"✗ R1 {rel} 重跑后字节不同 —— **生成过程不确定**。"
+                        f"常见根因：写进了当前时间、遍历顺序不稳定、浮点格式随环境变、"
+                        f"随机种子没固定。不确定的生成链会让指纹永远红，"
+                        f"然后闸门被关掉——先把不确定性消掉")
+    return errs
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--strict", action="store_true")
+    args = ap.parse_args()
+    errs = check()
+    if errs:
+        print("\n".join(errs))
+        return 1 if args.strict else 0
+    print("✓ 重生成一致（从源重跑一遍，产物逐字节相同——生成链是确定的）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

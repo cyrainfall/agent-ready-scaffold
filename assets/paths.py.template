@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""paths.py — 这个项目「东西放在哪」的唯一答案。
+
+为什么单独立一个文件：路径散在 N 个脚本里就是 N 份会各自漂移的真相——
+改一次布局要 grep 全仓，漏一处就是「脚本写去新位置、闸门读旧位置，
+两边都说自己是对的」。所有脚本从这里 import 布局；改布局只改这里。
+
+**别把 ROOT 改成 `Path(__file__).resolve().parent.parent`**，看着更稳，其实会
+同时废掉 `tools/selftest.py` 的夹具机制：它把闸门脚本指向真实仓库、却把 cwd 换成
+临时夹具目录，靠的就是 `ROOT = Path.cwd()`。改成 __file__ 之后，回归会拿真项目
+当被测对象、给出一片假绿。要改这一行，先想清楚回归怎么办。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+ROOT = Path.cwd()
+if not (ROOT / "AGENTS.md").is_file():
+    raise SystemExit(f"✗ 请在项目根目录跑（{ROOT} 下没有 AGENTS.md）")
+
+# ── 三层 ──────────────────────────────────────────────
+SRC = ROOT / "src"          # 源：人写（或经确认的生成）
+GEN = ROOT / "generated"    # 生成：脚本写，禁止手改
+DELIVER = ROOT / "deliver"  # 交付：发布出去的产物
+
+# ── 文档 ──────────────────────────────────────────────
+DOC = ROOT / "doc"
+LEDGER = DOC / "corrections.md"     # 纠正账本：规则的重放语料
+RULES = DOC / "rules.md"            # 规则登记簿：每条规则的生命状态
+MAP = DOC / "MAP.md"                # 地图 + 结构债（债不明写，下个 agent 就照抄）
+LOCKS = DOC / "locks"               # 人的确认记账：approve 写，lock_check 判
+
+# ── 工具 ──────────────────────────────────────────────
+TOOLS = ROOT / "tools"
+ARCHIVE = TOOLS / "retired"         # 退役闸门的归档地：删掉=把「当初拦什么」一起删了
