@@ -43,7 +43,24 @@ selftest 的夹具机制是「脚本指向真仓库、cwd 换成临时夹具」�
 `["make", ...]`。已做红绿验证（注入 → 红，还原 → 绿）。
 一次修好的东西必须有东西拦着它不被改回去，否则「修好了」只是当下那个 commit 的状态。
 
-CI 增加 Windows 腿，且**故意不装 make**，专门走 `tools/run.py`。
+5. **CI 上的「假绿」与它揪出的两个真问题。** 第一版 Windows 腿是绿的，
+   但绿得没有意义：GitHub 的 windows-2022 runner **预装了 GNU Make 4.4.1**，
+   所以它走的是 make，从来没测过 `run.py`——而普通 Windows 用户根本没有 make。
+   把 make 从 PATH 摘掉、加上断言之后，立刻又炸出两个：
+
+   - **不能赌机器上有 sh。** `[sh, "-c", cmd]` 在真机上过了，在 runner 上因为 PATH
+     形状不同找不到 sh，退回 cmd.exe，`@test -n` 直接语法错。
+     改成在 Python 里实现骨架用到的两条 POSIX 构造，不找 shell；看不懂的命令明说不会。
+   - **不能靠 PATH 猜 python。** `PY ?= python3` 在 Windows 上常常指向一个 bash 脚本
+     （`#!/usr/bin/env bash` + exec python.exe），MSYS 的 which 找得到，
+     CreateProcess 不认 shebang，返回 9009「找不到命令」。改成 `sys.executable`——
+     我们已经在 Python 里了，没有理由再靠 PATH 猜一个。
+
+   顺带补了 Makefile 变量解析：不读 `PY ?= python3` 时 `$(PY)` 展开成空串，
+   `run.py` 会把脚本自己当可执行文件跑，报 `Permission denied`。
+
+CI 现在有三条腿：ubuntu 24.04 × Python 3.9 / 3.12，以及 windows-2022 × 3.12
+（**故意摘掉 make**，专门走 `tools/run.py`，并断言 make 确实不可用）。
 
 ## v1.0.0 — 2026-12-12
 
