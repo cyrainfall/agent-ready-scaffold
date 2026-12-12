@@ -40,6 +40,9 @@ REPO = Path(__file__).resolve().parent.parent
 TOOLS = Path(__file__).resolve().parent
 PY = sys.executable
 
+sys.path.insert(0, str(TOOLS))
+import runtime  # 跨平台：输出与子进程统一 UTF-8（Windows 中文控制台是 GBK）
+
 # 夹具里那份「合法」的登记簿。别把它改写成空表——空表让所有生命周期用例失效。
 # 两行都必须与夹具 Makefile 对得上，否则 P11/P13 会先把裸夹具判红。
 RULES_FIXTURE = """# 规则登记簿
@@ -100,32 +103,40 @@ def make_fixture(dst: Path) -> Path:
     (dst / "deliver").mkdir()
     (dst / "doc" / "locks").mkdir(parents=True)
     (dst / "tools").mkdir(parents=True)      # repro_check 的夹具生成脚本放这
-    (dst / "AGENTS.md").write_text("# 夹具工程\n", encoding="utf-8")
+
+    # 夹具也要有 run.py / runtime.py。它代表「一个真实的被测项目」，而没有 make
+    # 的机器（Windows）上，repro_check 靠 tools/run.py 重建生成链——
+    # 夹具里缺这两个文件，那条判据就会以「can't open file run.py」的形式失败，
+    # 看起来像判据坏了，其实是夹具不完整。夹具必须**最小但合法**：
+    # 空到判据跑不出结果，和缺到判据跑不起来，是同一种错。
+    for tool in ("runtime.py", "run.py"):
+        src = TOOLS / tool
+        if src.is_file():
+            shutil.copy2(src, dst / "tools" / tool)
+    runtime.write_text(dst / "AGENTS.md", "# 夹具工程\n")
     for d in ("src", "generated", "deliver"):
-        (dst / d / "README.md").write_text(
-            f"# {d}/\n\n这层的契据：谁写、手改了会怎样、怎么重建。\n", encoding="utf-8")
-    (dst / "doc" / "corrections.md").write_text(
+        runtime.write_text(dst / d / "README.md",
+                           f"# {d}/\n\n这层的契据：谁写、手改了会怎样、怎么重建。\n")
+    runtime.write_text(dst / "doc" / "corrections.md",
         "# 纠正账本\n\n"
         "| # | 日期 | 内容 | 固化形态 |\n|---|------|------|----------|\n"
-        "| 1 | 2026-01-01 | 夹具示例行 | G1（tools/layout_check.py） |\n",
-        encoding="utf-8")
-    (dst / "doc" / "MAP.md").write_text(
-        "# 夹具地图\n\n## 结构债\n\n| # | 债 | 为什么 |\n|---|---|---|\n| 1 | 示例 | 示例 |\n",
-        encoding="utf-8")
+        "| 1 | 2026-01-01 | 夹具示例行 | G1（tools/layout_check.py） |\n")
+    runtime.write_text(dst / "doc" / "MAP.md",
+        "# 夹具地图\n\n## 结构债\n\n| # | 债 | 为什么 |\n|---|---|---|\n| 1 | 示例 | 示例 |\n")
 
     # 一份合法的登记簿：生命周期闸门的判据需要真实对象
-    (dst / "doc" / "rules.md").write_text(RULES_FIXTURE, encoding="utf-8")
-    (dst / "Makefile").write_text(MAKEFILE_FIXTURE, encoding="utf-8")
+    runtime.write_text(dst / "doc" / "rules.md", RULES_FIXTURE)
+    runtime.write_text(dst / "Makefile", MAKEFILE_FIXTURE)
 
     # 待确认对象 + 必须确认清单：确认闸门的判据需要真实对象
-    (dst / "src" / CONFIRM_FILE).write_text(
-        "---\ntitle: 夹具标题\nsummary: 夹具摘要\n---\n\n正文。\n", encoding="utf-8")
-    (dst / "doc" / "locks" / "_required.txt").write_text(
-        f"# 必须确认的清单\n{CONFIRM_NAME}\n", encoding="utf-8")
+    runtime.write_text(dst / "src" / CONFIRM_FILE,
+        "---\ntitle: 夹具标题\nsummary: 夹具摘要\n---\n\n正文。\n")
+    runtime.write_text(dst / "doc" / "locks" / "_required.txt",
+        f"# 必须确认的清单\n{CONFIRM_NAME}\n")
     _approve(dst)      # 默认给夹具造一份有效 lock；A1/A2/A3/A4 的用例各自破坏它
 
     # 一个盖了指纹的生成物（指纹闸门的判据需要真实对象）
-    (dst / "src" / "data.txt").write_text("demo data\n", encoding="utf-8")
+    runtime.write_text(dst / "src" / "data.txt", "demo data\n")
     # 注意：产物必须**由 build.py 生成**，不能手写一个「差不多」的内容——
     # 手写的内容和生成脚本产出不一致时，repro_check 的裸夹具用例会红，
     # 而它红的原因跟被测判据毫无关系（是夹具自己没对齐）。
@@ -135,11 +146,11 @@ def make_fixture(dst: Path) -> Path:
     # repro_check 只关心「重跑能不能得到同样的字节」，指纹由 make_fixture 自己盖。
     # 让夹具脚本去 import gen_manifest 会把两个闸门缠在一起：
     # 指纹一旦退役，重生成用例就跟着崩，而它本来不需要指纹。
-    (dst / "tools" / "build.py").write_text(
+    runtime.write_text(dst / "tools" / "build.py",
         "from pathlib import Path\n"
         "data = Path('src/data.txt').read_text(encoding='utf-8').strip()\n"
-        "Path('generated/report.txt').write_text(f'report:{data}\\n', encoding='utf-8')\n",
-        encoding="utf-8")
+        "with open('generated/report.txt','w',encoding='utf-8',newline='\\n') as f:\n"
+        "    f.write(f'report:{data}\\n')\n")
     subprocess.run([PY, "tools/build.py"], cwd=dst, check=True)
 
     # 指纹的盖章工具可能已经退役（被归档进 tools/retired/）。退役是正常处置，
@@ -169,17 +180,17 @@ def l2_break(d: Path) -> None:
 
 
 def l3_no_debt(d: Path) -> None:
-    (d / "doc" / "MAP.md").write_text("# 夹具地图\n\n## 索引\n\n无。\n", encoding="utf-8")
+    runtime.write_text(d / "doc" / "MAP.md", "# 夹具地图\n\n## 索引\n\n无。\n")
 
 
 def fp_tamper(d: Path) -> None:
     p = d / "generated" / "report.txt"
-    p.write_text(p.read_text(encoding="utf-8") + "手改一行\n", encoding="utf-8")
+    runtime.write_text(p, p.read_text(encoding="utf-8") + "手改一行\n")
 
 
 def fp_upstream(d: Path) -> None:
     p = d / "src" / "data.txt"
-    p.write_text(p.read_text(encoding="utf-8") + "上游变了\n", encoding="utf-8")
+    runtime.write_text(p, p.read_text(encoding="utf-8") + "上游变了\n")
 
 
 def repro_nondeterministic(d: Path) -> None:
@@ -188,19 +199,19 @@ def repro_nondeterministic(d: Path) -> None:
     这是指纹闸门**看不见**的一类故障，也是「报表跟重新生成的永远对不上」的病根：
     生成过程本身不确定，于是指纹永远红，然后闸门被关掉。
     """
-    (d / "tools" / "build.py").write_text(
+    runtime.write_text(d / "tools" / "build.py",
         "import datetime\n"
         "from pathlib import Path\n"
         "data = Path('src/data.txt').read_text(encoding='utf-8').strip()\n"
         "now = datetime.datetime.now().isoformat()\n"
-        "Path('generated/report.txt').write_text(f'report:{data} at {now}\\n', encoding='utf-8')\n",
-        encoding="utf-8")
+        "with open('generated/report.txt','w',encoding='utf-8',newline='\\n') as f:\n"
+        "    f.write(f'report:{data} at {now}\\n')\n")
 
 
 def ledger_todo(d: Path) -> None:
     p = d / "doc" / "corrections.md"
-    p.write_text(p.read_text(encoding="utf-8")
-                 .replace("G1（tools/layout_check.py）", "待办"), encoding="utf-8")
+    runtime.write_text(p, p.read_text(encoding="utf-8")
+                       .replace("G1（tools/layout_check.py）", "待办"))
 
 
 def lock_drop(d: Path) -> None:
@@ -211,8 +222,7 @@ def lock_drop(d: Path) -> None:
 def lock_surface_change(d: Path) -> None:
     """A2：确认面在 approve 之后被改。"""
     p = d / "src" / CONFIRM_FILE
-    p.write_text(p.read_text(encoding="utf-8").replace("夹具标题", "改过的标题"),
-                 encoding="utf-8")
+    runtime.write_text(p, p.read_text(encoding="utf-8").replace("夹具标题", "改过的标题"))
 
 
 def lock_tamper(d: Path) -> None:
@@ -220,12 +230,12 @@ def lock_tamper(d: Path) -> None:
     p = d / "doc" / "locks" / f"{CONFIRM_NAME}.lock"
     data = json.loads(p.read_text(encoding="utf-8"))
     data["fields"]["title"] = "偷偷改的标题"
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    runtime.write_text(p, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def lock_bad_json(d: Path) -> None:
     """A4：lock 不是合法 JSON。"""
-    (d / "doc" / "locks" / f"{CONFIRM_NAME}.lock").write_text("{坏掉的", encoding="utf-8")
+    runtime.write_text(d / "doc" / "locks" / f"{CONFIRM_NAME}.lock", "{坏掉的")
 
 
 def lock_no_surface(d: Path) -> None:
@@ -235,8 +245,7 @@ def lock_no_surface(d: Path) -> None:
 
 def lock_blank_surface(d: Path) -> None:
     """A6：对象在，但确认面字段全空——「确认空气」。"""
-    (d / "src" / CONFIRM_FILE).write_text(
-        "---\ntitle:\nsummary:\n---\n\n正文。\n", encoding="utf-8")
+    runtime.write_text(d / "src" / CONFIRM_FILE, "---\ntitle:\nsummary:\n---\n\n正文。\n")
 
 
 def lock_required_missing(d: Path) -> None:
@@ -252,7 +261,7 @@ def lock_no_confirm(d: Path) -> None:
 def rules_write(d: Path, row: str) -> None:
     """把夹具登记簿换成 head + 指定行。"""
     head = RULES_FIXTURE.split("\n|---|---|---")[0] + "\n|---|---|---|---|---|---|---|---|---|---|\n"
-    (d / "doc" / "rules.md").write_text(head + row, encoding="utf-8")
+    runtime.write_text(d / "doc" / "rules.md", head + row)
 
 
 def rules_bad_state(d: Path) -> None:
@@ -310,8 +319,7 @@ def rules_candidate_fake(d: Path) -> None:
 
 def rules_ghost(d: Path) -> None:
     """P11：登记簿说在役，Makefile 里没人跑它。"""
-    (d / "Makefile").write_text("SHELL := /bin/bash\nreadonly:\n\t@true\n",
-                                encoding="utf-8")
+    runtime.write_text(d / "Makefile", "SHELL := /bin/bash\nreadonly:\n\t@true\n")
 
 
 def rules_zombie(d: Path) -> None:
@@ -330,9 +338,9 @@ def rules_retired_still_wired(d: Path) -> None:
     rows = ("| R1 | 三层边界 | G1（tools/retired/layout_check.py） | 退役 | 低 | 3 | 0 "
             "| — | date:2099-01-01 | 害大于利 |\n")
     rules_write(d, rows)
-    (d / "Makefile").write_text(
+    runtime.write_text(d / "Makefile",
         "SHELL := /bin/bash\nreadonly:\n"
-        "\t@python3 tools/retired/layout_check.py --strict\n", encoding="utf-8")
+        "\t@python3 tools/retired/layout_check.py --strict\n")
 
 
 def rules_indirect_wired(d: Path) -> None:
@@ -341,30 +349,29 @@ def rules_indirect_wired(d: Path) -> None:
     这是「假红」，比漏判更糟：一条在跑的闸门被说成没人跑，人会开始不信这条闸门，
     然后把它关掉。真实项目的 Makefile 很少直接写 `verify: <闸门>`，都是串起来的。
     """
-    (d / "Makefile").write_text(
+    runtime.write_text(d / "Makefile",
         "SHELL := /bin/bash\n"
         "readonly:\n"
         "\t@python3 tools/layout_check.py --strict\n"
         "chain: linkfix\n"
         "\t@echo 'chain 二级依赖'\n"
         "linkfix:\n"
-        "\t@python3 tools/lock_check.py --strict\n", encoding="utf-8")
+        "\t@python3 tools/lock_check.py --strict\n")
 
 
 def rules_orphan_wired(d: Path) -> None:
     """P13：脚本挂进 make，登记簿查无此人。"""
-    (d / "Makefile").write_text(
+    runtime.write_text(d / "Makefile",
         "SHELL := /bin/bash\nreadonly:\n"
         "\t@python3 tools/layout_check.py --strict\n"
-        "\t@python3 tools/ghost_check.py --strict\n", encoding="utf-8")
+        "\t@python3 tools/ghost_check.py --strict\n")
 
 
 def rules_no_archive(d: Path) -> None:
     """P4：退役了但脚本没进 tools/retired/。"""
     rows = ("| R1 | 三层边界 | G1（tools/layout_check.py） | 退役 | 低 | 3 | 0 "
             "| — | date:2099-01-01 | 害大于利 |\n")
-    (d / "Makefile").write_text("SHELL := /bin/bash\nreadonly:\n\t@true\n",
-                                encoding="utf-8")
+    runtime.write_text(d / "Makefile", "SHELL := /bin/bash\nreadonly:\n\t@true\n")
     rules_write(d, rows)
 
 
@@ -489,13 +496,18 @@ def check_approve_contract(d: Path) -> None:
 def run(cmd: list[str], cwd: Path, stdin: str | None = None) -> tuple[int, str]:
     # stdin 默认接 /dev/null：夹具里的闸门不该继承调用者的键盘。
     # （approve.py 现在会检查 isatty，继承终端会让「非交互」用例失去意义。）
-    p = subprocess.run([PY, str(REPO / cmd[0]), *cmd[1:]],
-                       cwd=cwd, capture_output=True, text=True, input=stdin,
-                       stdin=None if stdin is not None else subprocess.DEVNULL)
-    return p.returncode, (p.stdout or "") + (p.stderr or "")
+    #
+    # 走 runtime.run 而不是 subprocess.run(text=True)：后者按 locale 解码，
+    # 中文 Windows 上就是 GBK，而闸门的输出里有 ✓ 和中文标点——于是 40 个用例
+    # 全部以「期望 exit 1 且含 P11，实得 exit 1」这种看不懂的方式失败。
+    # 那种失败最坏的地方是：它看起来像判据坏了，实际是编码坏了，
+    # 于是人会去改判据，而真正该改的是这一行。
+    p = runtime.run([PY, str(REPO / cmd[0]), *cmd[1:]], cwd=cwd, stdin=stdin)
+    return p.returncode, runtime.output(p)
 
 
 def main() -> int:
+    runtime.setup()          # 先钉住输出编码，否则 Windows 上第一行 print 就崩
     args = sys.argv[1:]
     if "--list" in args:
         for c in CASES:

@@ -10,6 +10,11 @@
 #   verify    上面两档的入口
 #   selftest  闸门自己的回归
 
+# 用 bash 而不是 sh：命令体里有 `||`、`@test -n` 这类写法。
+# Windows 上 make 通常来自 MSYS2/Git for Windows，它自带 bash；
+# 若 shell 不在 /bin/bash（少见），把这一行改成实际路径即可。
+# 没有 make 的机器用 tools/run.py，它读同一份文件、跑同一批目标——
+# 所以下面这些目标在任何平台上只有一处定义。
 SHELL := /bin/bash
 PY ?= python3
 

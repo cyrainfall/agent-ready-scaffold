@@ -51,7 +51,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import paths  # 布局的唯一答案
+import paths    # 布局的唯一答案
+import runtime  # 跨平台：输出与子进程统一 UTF-8（Windows 上是必需的）
 
 LOCK_VERSION = 1
 
@@ -136,8 +137,9 @@ def write_lock(name: str, who: str, items: list[tuple[str, str]]) -> Path:
         "approved_by": who,
     }
     p = lock_for(name)
-    p.write_text(json.dumps(lock, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                 encoding="utf-8")
+    # 换行固定 LF：lock 要进 git、要跨机器核对，Windows 上写出 CRLF 会让
+    # 「同一个确认面」在两台机器上得到不同的文件字节。
+    runtime.write_text(p, json.dumps(lock, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
     return p
 
 
@@ -158,6 +160,7 @@ def render(name: str, items: list[tuple[str, str]], notes: list[str]) -> str:
 
 
 def main() -> int:
+    runtime.setup()          # 先钉住输出编码，否则 Windows 上第一行 print 就崩
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True, help="确认对象的标识（篇目 slug / 批次号…）")
     ap.add_argument("--as", dest="who", default=os.environ.get("USER", "unknown"),
@@ -217,7 +220,7 @@ def main() -> int:
         return 1
 
     write_lock(name, args.who, items)
-    print(f"\n✓ 已确认并记账：{lock_for(name).relative_to(paths.ROOT)}")
+    print(f"\n✓ 已确认并记账：{runtime.rel(lock_for(name), paths.ROOT)}")
     print(f"  下一步：git add 这份 lock（它要进版本库，否则「谁认下的」没人证）；"
           f"确认面再动一个字就得重跑本命令。")
     return 0

@@ -22,6 +22,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runtime  # 跨平台：输出统一 UTF-8
+
 MANIFEST_NAME = ".manifest.json"
 
 
@@ -48,8 +51,9 @@ def stamp(rel: str, by: str, inputs: list[str], root: Path | None = None) -> Non
         "input_shas": {p: sha256(root / p) for p in inputs},
         "stamped_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
-    man.write_text(json.dumps({"entries": entries}, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8")
+    # 用 runtime.write_text：指纹文件会进 git、会被逐字节核对，
+    # Windows 上 Path.write_text 写出 CRLF 会让「同一个生成物」在两端指纹不同。
+    runtime.write_text(man, json.dumps({"entries": entries}, ensure_ascii=False, indent=2) + "\n")
 
 
 def verify(root: Path | None = None) -> list[str]:
@@ -79,6 +83,7 @@ def verify(root: Path | None = None) -> list[str]:
 
 
 def main() -> int:
+    runtime.setup()          # 先钉住输出编码，否则 Windows 上第一行 print 就崩
     ap = argparse.ArgumentParser()
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--strict", action="store_true")

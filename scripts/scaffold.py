@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """scaffold.py — 把 assets/ 的模板装进一个新项目，并当场验证。
 
-为什么要有这个脚本：模板是 15 个文件，靠人（或 agent）一个个 cp + 改名 + 替换占位符，
+为什么要有这个脚本：模板是 17 个文件，靠人（或 agent）一个个 cp + 改名 + 替换占位符，
 就一定会漏——漏掉 `doc/MAP.md` 的人不会发现，因为 L3 判据还没装上；漏掉
 `doc/locks/_required.txt` 的人会得到一个「A1 红但不知道为什么」的项目。
 而这个技能的整个论点是「别靠自觉」，那么它自己的安装步骤也不该靠自觉。
@@ -43,6 +43,8 @@ MAP: dict[str, str] = {
     "corrections.md.template": "doc/corrections.md",
     "rules.md.template": "doc/rules.md",
     "locks_required.txt.template": "doc/locks/_required.txt",
+    "runtime.py.template": "tools/runtime.py",
+    "run.py.template": "tools/run.py",
     "paths.py.template": "tools/paths.py",
     "layout_check.py.template": "tools/layout_check.py",
     "gen_manifest.py.template": "tools/gen_manifest.py",
@@ -60,6 +62,24 @@ LAYERS: dict[str, str] = {
     "deliver": "交付层",
 }
 
+
+
+def _setup_utf8() -> None:
+    """把 stdout/stderr 钉成 UTF-8。
+
+    中文版 Windows 的控制台代码页是 936（GBK），`print("✓")` 会直接
+    UnicodeEncodeError——崩在输出上，而不是判据上。于是脚本看起来「炸了」，
+    而它其实一个字都没判。这两个脚本要在 Windows 上验证技能本身，
+    所以它们自己必须先活得下来。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
 
 def layer_readme(name: str, label: str, project: str) -> str:
     """层契据：这层谁写、手改了会怎样、怎么重建。三句话缺一不可。"""
@@ -87,7 +107,21 @@ def layer_readme(name: str, label: str, project: str) -> str:
     return f"# {label} — `{name}/`\n\n{body}"
 
 
+
+def _write_lf(path: Path, text: str) -> None:
+    """写文本，换行固定 LF（跨平台一致的字节）。
+
+    为什么不直接用 Path.write_text：它在 Windows 上把 \n 翻译成 \r\n。
+    安装器装出来的 Makefile 会因此和模板字节不同，而后续所有「按行」的操作
+    （tab 缩进、`# build:\n` 这种替换）都是按 LF 写的，于是静默失效。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
 def main() -> int:
+    _setup_utf8()
     ap = argparse.ArgumentParser()
     ap.add_argument("target", nargs="?", help="目标目录（不存在就建，存在且非空时需 --force）")
     ap.add_argument("--project", help="项目名，替换 __PROJECT__（默认取目录名）")
@@ -136,13 +170,16 @@ def main() -> int:
         rel_path.parent.mkdir(parents=True, exist_ok=True)
         text = (ASSETS / src_name).read_text(encoding="utf-8")
         text = text.replace("__PROJECT__", project).replace("__DESC__", args.desc)
-        rel_path.write_text(text, encoding="utf-8")
+        # 换行固定 LF。Windows 上 write_text 会写成 CRLF，后果不止「看着不一样」：
+        # Makefile 的 `\t` 缩进与 `.replace("# build:\\n", "build:\\n")` 这类
+        # 按行操作全部按 LF 写，CRLF 会让它们静默匹配不上——
+        # 实测表现是 selftest 的 R1 用例在 Windows 上永远走「没有生成链」分支。
+        _write_lf(rel_path, text)
         written.append(rel)
 
     # 4. 层契据
     for d, label in LAYERS.items():
-        (target / d / "README.md").write_text(
-            layer_readme(d, label, project), encoding="utf-8")
+        _write_lf(target / d / "README.md", layer_readme(d, label, project))
         written.append(f"{d}/README.md")
 
     print(f"✓ 装入 {len(written)} 个文件 → {target}")
@@ -162,11 +199,16 @@ def main() -> int:
 
     # 6. 当场验证
     if args.no_verify:
-        print("\n· 跳过了 make verify-all（--no-verify）")
+        print("\n· 跳过了 verify-all（--no-verify）")
     else:
-        print("\n── make verify-all ──")
-        p = subprocess.run(["make", "verify-all"], cwd=target,
-                           capture_output=True, text=True)
+        # 有 make 用 make，没有就退回 tools/run.py（读同一份 Makefile）。
+        # Windows 默认没有 make，硬编码 ["make", ...] 会在装完之后直接
+        # FileNotFoundError——那时项目已经装好了，人只会以为「技能坏了」。
+        cmd = (["make", "verify-all"] if shutil.which("make")
+               else [sys.executable, str(target / "tools" / "run.py"), "verify-all"])
+        print(f"\n── {cmd[0]} verify-all ──")
+        p = subprocess.run([str(c) for c in cmd], cwd=target,
+                           capture_output=True, encoding="utf-8", errors="replace")
         out = ((p.stdout or "") + (p.stderr or "")).strip()
         tail = "\n".join(out.splitlines()[-6:])
         if p.returncode == 0:

@@ -27,6 +27,8 @@ LEDGER = ROOT / "doc" / "corrections.md"
 ROW = re.compile(r"^\|\s*(\d+)\s*\|\s*([-\d]+)\s*\|\s*(.+?)\s*\|\s*(.+?)\s*\|$")
 SCRIPT = re.compile(r"tools/([\w./-]+\.py)")
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import runtime  # 跨平台：输出统一 UTF-8（Windows 中文控制台是 GBK，print ✓ 会崩）
 
 
 def check() -> list[str]:
@@ -55,6 +57,7 @@ def check() -> list[str]:
 
 
 def main() -> int:
+    runtime.setup()          # 先钉住输出编码，否则 Windows 上第一行 print 就崩
     errs = check()
     if errs:
         print("\n".join(errs))

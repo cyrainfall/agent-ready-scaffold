@@ -44,9 +44,28 @@ python3 scripts/scaffold.py ~/my-project --project "my-project" --desc "一句�
 python3 scripts/scaffold.py --list    # 只看会装哪些文件
 ```
 
-装出来是一个三层结构（`src/` 人写 / `generated/` 脚本写 / `deliver/` 发布）加 15 个模板：
+装出来是一个三层结构（`src/` 人写 / `generated/` 脚本写 / `deliver/` 发布）加 17 个模板：
 布局闸门、生成物指纹、重生成一致性、人的确认 lock、纠正账本、规则登记簿与元闸门，
 以及闸门自己的 40 个红绿回归用例。
+
+## 平台
+
+macOS / Linux / Windows 都能用，CI 三个平台都跑。
+
+Windows 上有一条要提前知道：**它默认没有 make**。所以骨架自带 `tools/run.py`——
+读同一份 `Makefile`、跑同一批目标，目标定义仍然只有一处。装完之后 `scaffold.py`
+会自己挑能用的那条路，你不需要额外做什么：
+
+```bash
+python tools/run.py verify-all      # 没有 make 时，等价于 make verify-all
+python tools/run.py --list          # 看有哪些目标
+```
+
+真想要 make 也可以（`winget install ezwinports.make`），但**不装也能全绿**。
+
+`tools/runtime.py` 是跨平台的那一层：输出与子进程统一 UTF-8（中文 Windows 的默认
+编码是 GBK，`print("✓")` 会直接崩）、文本写入固定 LF（否则 CRLF 会让指纹和按行操作
+静默失配）、相对路径固定用 `/`。这三件事都有真实代价，细节写在那个文件的头部注释里。
 
 ## 维护
 
@@ -61,7 +80,12 @@ python3 scripts/verify_skill.py
 `SKILL.md`、`scripts/*.py` 与 `assets/` 之间的一致性——文档里报的数字和实际文件数
 说同一件事。
 
-这条命令也是 CI 跑的东西（`.github/workflows/verify.yml`），push 与 PR 都会跑。
+这条命令也是 CI 跑的东西（`.github/workflows/verify.yml`），push 与 PR 都会跑，
+包括一条 **Windows** 腿（而且故意不装 make，专门走 `tools/run.py` 那条路）。
+
+`verify_skill.py` 里还有一条 `check_portability()`：它会拦下模板里重新出现的
+裸 `Path.write_text(` 和硬编码 `["make", ...]`。**一次修好的东西，必须有东西拦着它不被改回去**，
+否则「修好了」只是当下那个 commit 的状态。
 
 **注意**：判据编号（L1/L2/L3、A1–A7、P1–P13）在 `SKILL.md`、`references/` 和模板注释里
 互相引用。改编号要三处一起改，`verify_skill.py` 只核文件存在与数字，核不出语义错位——
@@ -75,7 +99,7 @@ python3 scripts/verify_skill.py
 ```
 SKILL.md              技能本体（方法论 + 工作流 + 反模式）
 references/           深挖文档：patterns / checker-design / rule-lifecycle
-assets/*.template     15 个脚手架模板，装进目标项目时去掉 .template 后缀
+assets/*.template     17 个脚手架模板，装进目标项目时去掉 .template 后缀
 scripts/scaffold.py   安装器：建三层 + 按 MAP 装模板 + 当场验证
 scripts/verify_skill.py  技能自己的闸门（CI 跑的就是它）
 evals/evals.json      技能的评测用例

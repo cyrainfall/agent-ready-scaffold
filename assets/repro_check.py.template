@@ -42,10 +42,27 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import paths  # 布局的唯一答案
+import paths    # 布局的唯一答案
+import runtime  # 跨平台：输出与子进程统一 UTF-8
 
-# 怎么重跑生成链。默认走 make 的 build 目标；项目没有 make 就改成实际命令。
-BUILD_CMD = ["make", "build"]
+# 怎么重跑生成链。
+#
+# 默认走 make 的 build 目标，**没有 make 就自动退回 tools/run.py**（读同一份
+# Makefile，跑同一个目标）。原先是硬编码 ["make", "build"]，注释里写「没有 make
+# 就改成实际命令」——实测发现那句话没用：Windows 上没人会为了一条注释去改代码，
+# 而这条闸门在那边会以 FileNotFoundError 的形式崩掉，报错里没有一个字提到 make。
+# 「让人记得改」正是这个技能反对的那件事，所以改成自动判。
+#
+# 注意：**不能**在模块顶层把它算成常量。selftest 的夹具机制是「脚本指向真仓库、
+# cwd 换成临时夹具」——顶层算出来的 run.py 路径会固定指向真仓库的 tools/，
+# 于是回归里跑的其实是真项目的 Makefile，而不是夹具的。那种假绿/假红
+# 在 macOS 上恰好因为 make 存在而看不出来（走 make，用的是 cwd），
+# 一到没有 make 的 Windows 上就暴露成「夹具明明有 build 目标却说没有」。
+def build_cmd() -> list[str]:
+    """这次运行该用什么命令重建。按 cwd（paths.ROOT）解析，不按 __file__。"""
+    if runtime.has_make():
+        return ["make", "build"]
+    return [sys.executable, str(paths.ROOT / "tools" / "run.py"), "build"]
 # 哪些目录算「产物」（相对项目根）。默认是生成层；有交付层的项目把交付层也加上，
 # 因为交付层同样应该能从源重建。
 OUTPUT_DIRS = ("generated",)
@@ -65,18 +82,32 @@ def snapshot(roots: list[Path]) -> dict[str, bytes]:
             continue
         for p in sorted(root.rglob("*")):
             if p.is_file() and p.name not in EXCLUDE:
-                out[str(p.relative_to(paths.ROOT))] = p.read_bytes()
+                out[runtime.rel(p, paths.ROOT)] = p.read_bytes()   # 键固定用 '/'，否则 Windows 上是反斜杠，指纹跨机器对不上
     return out
 
 
-def rebuild() -> tuple[bool, str]:
-    p = subprocess.run(BUILD_CMD, cwd=paths.ROOT, capture_output=True, text=True)
-    return p.returncode == 0, ((p.stdout or "") + (p.stderr or "")).strip()
+def rebuild() -> tuple[int, str]:
+    """跑一遍生成链，返回 (退出码, 输出)。
+
+    返回退出码而不是布尔值，是因为调用方要区分三种情况，而它们只看输出文本
+    分不干净：0 = 跑通了；3 = **没有 build 目标**（run.py 的约定，合法的
+    「还没生成链」）；其他 = 生成链真的坏了。把这三者压成 bool 之后，
+    「没有目标」只能靠匹配报错文案来判断，而文案是给人看的、会改。
+    """
+    p = runtime.run(build_cmd(), cwd=paths.ROOT)
+    return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
 
 
 def _no_build_target(log: str) -> bool:
-    """make 报「没有这个目标」——区别于「目标存在但跑挂了」。"""
-    return bool(re.search(r"(No rule to make target|Nothing to be done)", log))
+    """「没有 build 目标」——区别于「目标存在但跑挂了」。
+
+    两种执行路径的文案都要认：make 说 `No rule to make target`，
+    tools/run.py 说 `目标 'build' 不存在`。只认前者的话，Windows 上
+    （没有 make，走 run.py）这个分支永远不成立，于是「还没生成链」这个
+    合法的初始状态会被判成「重生成失败」——新项目第一次 verify-all 就红，
+    而它什么都没做错。判据分不清这两种情况，人学会的第一件事就是忽略它。
+    """
+    return bool(re.search(r"(No rule to make target|Nothing to be done|目标 ['\"]?build['\"]? 不存在)", log))
 
 
 def check() -> list[str]:
@@ -86,17 +117,17 @@ def check() -> list[str]:
         print("· 还没有产物，跳过重生成比对（第一次生成之后再跑就有意义了）")
         return []
 
-    ok, log = rebuild()
-    if not ok:
+    code, log = rebuild()
+    if code != 0:
         # 没有生成链是**合法**的初始状态（骨架刚装好时 build 还是注释掉的目标）。
         # 这时候红会让新项目第一次 verify-all 就失败，而它什么都没做错——
         # 于是人学会的第一件事是「ignore 这条」。
         # 判据要能分清「还没生成链」和「生成链坏了」。
-        if _no_build_target(log):
+        if code == 3 or _no_build_target(log):
             print("· 还没有生成链（Makefile 里没有 build 目标），跳过重生成比对。"
                   "第一个生成脚本落地时把这条接上")
             return []
-        return [f"✗ R1 重生成失败：`{' '.join(BUILD_CMD)}` 返回非 0 —— "
+        return [f"✗ R1 重生成失败：`{' '.join(build_cmd())}` 返回非 0 —— "
                 f"先让生成链跑通再谈一致性。输出尾 5 行：\n    "
                 + "\n    ".join(log.splitlines()[-5:])]
 
@@ -118,6 +149,7 @@ def check() -> list[str]:
 
 
 def main() -> int:
+    runtime.setup()          # 先钉住输出编码，否则 Windows 上第一行 print 就崩
     ap = argparse.ArgumentParser()
     ap.add_argument("--strict", action="store_true")
     args = ap.parse_args()

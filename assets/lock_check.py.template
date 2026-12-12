@@ -42,6 +42,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import paths                     # 布局的唯一答案
+import runtime                    # 跨平台：输出统一 UTF-8
 import approve                   # 确认面的定义与指纹：两处共用，才不会有第二份真相
 # 只用 approve 的五个公开符号：lock_for / surface / surface_sha / surface_origin /
 # SURFACE_FIELDS。改装 approve.py 时只改函数体、别改这些名字——有个真实事故是
@@ -55,7 +56,7 @@ def required_names() -> tuple[list[str], str | None]:
     """读「必须确认」清单。没有这份清单时返回空——那是配置缺失，不是绿。"""
     p = paths.LOCKS / "_required.txt"
     if not p.is_file():
-        return [], (f"✗ A1 没有 {p.relative_to(paths.ROOT)} —— 这份清单说「哪些东西必须"
+        return [], (f"✗ A1 没有 {runtime.rel(p, paths.ROOT)} —— 这份清单说「哪些东西必须"
                     f"人点头」，没有它，这条闸门不知道该核谁，也就只能永远报绿。"
                     f"建一份，一行一个名字（# 开头是注释）；一个都不需要就写一行 `# 无`")
     names = []
@@ -73,15 +74,15 @@ def load_lock(name: str) -> tuple[dict | None, str | None]:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
-        return None, f"A4 {p.relative_to(paths.ROOT)} 不是合法 JSON（{e}）"
+        return None, f"A4 {runtime.rel(p, paths.ROOT)} 不是合法 JSON（{e}）"
     if not isinstance(data, dict):
-        return None, f"A4 {p.relative_to(paths.ROOT)} 顶层不是对象"
+        return None, f"A4 {runtime.rel(p, paths.ROOT)} 顶层不是对象"
     return data, None
 
 
 def check_one(name: str, notes: list[str]) -> list[str]:
     errs: list[str] = []
-    rel = approve.lock_for(name).relative_to(paths.ROOT)
+    rel = runtime.rel(approve.lock_for(name), paths.ROOT)
     lock, bad = load_lock(name)
     if bad:
         return [f"✗ {bad} —— 别手改 lock；删掉它并由人重跑 "
@@ -150,6 +151,7 @@ def check() -> tuple[list[str], list[str]]:
 
 
 def main() -> int:
+    runtime.setup()          # 先钉住输出编码，否则 Windows 上第一行 print 就崩
     ap = argparse.ArgumentParser()
     ap.add_argument("--strict", action="store_true")
     args = ap.parse_args()

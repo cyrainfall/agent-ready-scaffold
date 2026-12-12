@@ -24,7 +24,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import paths  # 布局的唯一答案
+import paths    # 布局的唯一答案
+import runtime  # 跨平台：输出统一 UTF-8
 
 
 def check() -> list[str]:
@@ -43,13 +44,13 @@ def check() -> list[str]:
                         f"没有契据的层，下个 agent 就把手改当合法操作")
     # L3 地图与结构债
     if not paths.MAP.is_file():
-        errs.append(f"L3 结构债：{paths.MAP.relative_to(paths.ROOT)} 不存在 —— "
+        errs.append(f"L3 结构债：{runtime.rel(paths.MAP, paths.ROOT)} 不存在 —— "
                     f"照 assets/MAP.md 建一份；三节的目的是让「现在哪一块是凑合的」"
                     f"有地方可写。债不明写，下个 agent 就把债当模式照抄")
     else:
         text = paths.MAP.read_text(encoding="utf-8")
         if "结构债" not in text:
-            errs.append(f"L3 结构债：{paths.MAP.relative_to(paths.ROOT)} 里没有"
+            errs.append(f"L3 结构债：{runtime.rel(paths.MAP, paths.ROOT)} 里没有"
                         f"「结构债」一节 —— 加一节，一条一行写清「债是什么 / 现在为什么"
                         f"这样 / 代价 / 还债触发条件」；没有债就写「暂无」，别让它消失，"
                         f"下个 agent 会拿缺失当许可证")
@@ -57,6 +58,7 @@ def check() -> list[str]:
 
 
 def main() -> int:
+    runtime.setup()          # 先钉住输出编码，否则 Windows 上第一行 print 就崩
     ap = argparse.ArgumentParser()
     ap.add_argument("--strict", action="store_true", help="有失败即返回 1")
     args = ap.parse_args()

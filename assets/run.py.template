@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""run.py — 没有 make 的时候，用 Python 跑 Makefile 里的目标。
+
+## 为什么需要它
+
+Windows 默认没有 make：Git Bash 不带、Anaconda 不带、PowerShell 更不带。
+而这份骨架把 `make verify-all` 当作唯一入口——于是整个技能在 Windows 上一装完
+就撞在 `FileNotFoundError: [WinError 2]` 上，而它其实一条判据都没跑过。
+这比「判据写错了」更糟：技能的核心论点是「闸门可执行、秒级、开处方」，
+而它在半个平台连启动都不行。
+
+## 为什么是「读 Makefile」而不是「另写一份目标表」
+
+另写一份就是把目标定义变成两份会各自漂移的真相——这正是这个技能反对的
+`paths.py` 那个论点的同一件事。所以这里**解析同一份 Makefile**，
+目标、依赖、顺序全部只有一处定义；Windows 与 macOS 跑的是同一份骨架。
+
+## 它判不了
+
+Make 的完整语义。变量展开、函数、条件、模式规则、`.PHONY` 之外的很多特性
+都不支持。它只认得这份骨架实际用到的形状：
+
+    target: dep1 dep2          # 显式依赖
+    	@python3 tools/x.py     # tab 开头的命令体
+
+遇到不认识的构造会**明说**而不是猜——猜错的执行比不执行更危险。
+真需要完整 make 语义时，装一个 make（`winget install ezwinports.make` 或
+`scoop install make`）比把这份解析器写复杂更划算。
+
+## 用法
+
+    python3 tools/run.py verify-all          # 等价于 make verify-all
+    python3 tools/run.py --list              # 有哪些目标
+    python3 tools/run.py approve NAME=note   # 带变量
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+MAKEFILE = ROOT / "Makefile"
+
+# 目标行：`name: deps`（`:=` 是变量赋值，不是目标）
+TARGET_RE = re.compile(r"^([A-Za-z][\w-]*)\s*:(?!=)\s*(.*)$")
+# 命令体里的 make 递归调用：`$(MAKE) sub` / `make sub`。
+# 只认「命令段开头」的那一个，不匹配任意位置的 `make`——否则
+# `echo "✗ 用法：make approve NAME=<名>"` 里那两个字会被换成 run.py 的绝对路径，
+# 于是给人看的处方变成一行谁也读不懂的路径。这就是「报错开处方」这条规则
+# 在自己的实现里被违反的样子。
+# 实现放在 rewrite_recursion() 里按 shell 分隔符切段判断，不用正则前瞻——
+# 前瞻写法能过，但下一个人看不懂，而看不懂的判据会被绕开。
+MAKE_CALL_RE = re.compile(r"^(?:\$[({]MAKE[)}]|make)\s+([A-Za-z][\w-]*)$")
+
+
+def parse(text: str) -> dict[str, tuple[list[str], list[str]]]:
+    """把 Makefile 切成 {目标: (显式依赖, 命令体行)}。只为跑这份骨架，不做完整解析。"""
+    targets: dict[str, tuple[list[str], list[str]]] = {}
+    cur: str | None = None
+    for raw in text.splitlines():
+        line = raw.rstrip("\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            # 空行结束一个目标的命令体；注释行在 make 里不结束，但这份骨架里
+            # 注释都写在目标之前，按结束处理更不容易把注释误当命令
+            if not line.strip():
+                cur = None
+            continue
+        m = TARGET_RE.match(line)
+        if m and not line.startswith("\t"):
+            cur = m.group(1)
+            deps = [d for d in m.group(2).split() if not d.startswith("$")]
+            targets.setdefault(cur, ([], []))
+            targets[cur] = (deps, targets[cur][1])
+            continue
+        if cur is not None and line.startswith("\t"):
+            body = line[1:]
+            targets[cur][1].append(body)
+            continue
+        if cur is not None and line.startswith(" "):
+            # 空格缩进在 make 里也是命令体（常见于 heredoc），保守地接受
+            targets[cur][1].append(line.strip())
+            continue
+        cur = None
+    return targets
+
+
+def load() -> dict[str, tuple[list[str], list[str]]]:
+    if not MAKEFILE.is_file():
+        raise SystemExit(f"✗ 找不到 {MAKEFILE} —— run.py 靠它拿目标定义，"
+                         f"没有 Makefile 就无从执行。先把它补上")
+    return parse(MAKEFILE.read_text(encoding="utf-8"))
+
+
+def strip_prefix(cmd: str) -> tuple[str, bool]:
+    """去掉 make 的命令前缀，返回 (真命令, 是否 @静默)。"""
+    silent = False
+    cmd = cmd.strip()
+    while cmd[:1] in ("@", "-", "+"):
+        if cmd[0] == "@":
+            silent = True
+        cmd = cmd[1:].lstrip()
+    return cmd, silent
+
+
+def rewrite_recursion(cmd: str) -> str:
+    """把命令段开头的 `make sub` 换成调用本脚本，其余位置的 make 原样保留。
+
+    按 shell 的段分隔符（`&&`、`||`、`;`、`|`）切段，逐段判断开头。
+    这样 `echo "用法：make approve ..."` 里的 make 不会被误替换——
+    它不在段首，而且它在引号里。
+    """
+    import shlex as _shlex
+
+    parts = re.split(r"(\s*(?:&&|\|\||;|\|)\s*)", cmd)
+    out: list[str] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1:                 # 分隔符本身
+            out.append(part)
+            continue
+        stripped = part.strip()
+        # 引号里的内容不动：`echo "...make..."` 不该被改写
+        if stripped and not (stripped.startswith('"') or stripped.startswith("'")):
+            m = MAKE_CALL_RE.match(stripped)
+            if m:
+                target = m.group(1)
+                out.append(f'"{sys.executable}" "{HERE / "run.py"}" {target}')
+                continue
+        out.append(part)
+    return "".join(out)
+
+
+
+def run_target(name: str, targets, variables: dict[str, str], seen: set[str]) -> int:
+    if name in seen:
+        return 0                      # 防依赖环；make 自己也会只跑一次
+    if name not in targets:
+        # 退出码 3 是「没有这个目标」，区别于「目标跑了但失败」（非 0 的其他值）。
+        # 调用方（tools/repro_check.py）靠这个区分「项目还没有生成链」和
+        # 「生成链坏了」——前者是合法初始状态，不该红。
+        print(f"✗ 目标 {name!r} 不存在。可用目标：{'、'.join(sorted(targets))} —— "
+              f"目标只在 Makefile 里定义一次，run.py 不维护第二份", file=sys.stderr)
+        raise SystemExit(3)
+
+    deps, body = targets[name]
+    seen.add(name)
+    for dep in deps:
+        if dep in targets:
+            code = run_target(dep, targets, variables, seen)
+            if code != 0:
+                return code
+
+    import subprocess
+
+    for raw in body:
+        cmd, silent = strip_prefix(raw)
+        if not cmd:
+            continue
+        # 变量替换：$(NAME) / ${NAME}
+        def sub(m: re.Match) -> str:
+            key = m.group(1)
+            return variables.get(key, "")
+        cmd = re.sub(r"\$[({]([A-Za-z_]\w*)[)}]", sub, cmd)
+        # make 递归调用 → 转成对 run.py 自己的调用，保持同一套目标定义
+        cmd = rewrite_recursion(cmd)
+        if not silent:
+            print(f"  $ {cmd}", flush=True)
+        # 命令体里有 `||`、`&&`、`@test -n` 这类 POSIX 语法，必须交给 sh/bash。
+        # 怎么调见 _shell_argv 的注释——那里记着三个只有真机才暴露的坑。
+        p = subprocess.run(_shell_argv(cmd), cwd=ROOT)
+        if p.returncode != 0:
+            return p.returncode
+    return 0
+
+
+def _shell_argv(cmd: str) -> list[str]:
+    """把一条命令包成「用哪个 shell、怎么调用」的 argv。
+
+    这段是踩了三轮才对的，每一步都是真机报错逼出来的，记下来免得下一个人重踩：
+
+      1. 硬编码 `C:\\Program Files\\Git\\bin\\bash.exe` 传 `executable=` → 报
+         `No such file or directory`。原因是 MSYS 运行时对带空格的路径再做一次
+         POSIX 转换，把它切成 `/c/Program: Files\\...`。错误信息完全看不出是空格。
+      2. 改用 8.3 短路径 `C:\\PROGRA~1\\...` → 报 `/c: /c: Is a directory`。
+         短路径躲开了空格，但没躲开转换。
+      3. 用 `shell=True` 不指定 executable → Windows 上落到 cmd.exe，
+         `@test -n` 这种 POSIX 语法直接语法错。
+
+    正确的形状是**列表形式显式调 sh**：`[sh, "-c", cmd]`。
+    `shell=True` 在 Windows 上会给 shell 传 `/c <cmd>`，而 MSYS 的 sh 把 `/c`
+    当成 C: 盘挂载点；显式写 `-c` 就没有这个歧义。
+    """
+    import shutil
+
+    if os.name == "nt":
+        # Git for Windows 自带 sh；没有就退回 cmd（至少简单命令能跑）
+        for name in ("sh.exe", "bash.exe", "sh", "bash"):
+            found = shutil.which(name)
+            if found:
+                return [found, "-c", cmd]
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", cmd]
+    return [shutil.which("bash") or "/bin/sh", "-c", cmd]
+
+
+def main() -> int:
+    sys.path.insert(0, str(HERE))
+    try:
+        import runtime
+    except ImportError:
+        # 在技能仓库里直接跑模板时（HERE 是 assets/ 而不是 tools/），
+        # runtime.py 就在同目录但叫 .template。这条分支只服务开发期的自测，
+        # 装进项目之后走上面那条。
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "runtime", HERE / "runtime.py.template")
+        if spec is None or spec.loader is None:
+            raise
+        runtime = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runtime)
+    runtime.setup()
+
+    ap = argparse.ArgumentParser(
+        description="没有 make 时用 Python 跑 Makefile 里的目标")
+    ap.add_argument("target", nargs="?", help="要跑的目标（如 verify-all）")
+    ap.add_argument("--list", action="store_true", help="列出所有目标")
+    ap.add_argument("assign", nargs="*", help="变量，形如 NAME=note")
+    args = ap.parse_args()
+
+    targets = load()
+    if args.list or not args.target:
+        print("可用目标：")
+        for name in sorted(targets):
+            deps, body = targets[name]
+            print(f"  {name:<16} {len(body)} 条命令"
+                  + (f"  依赖：{' '.join(deps)}" if deps else ""))
+        return 0
+
+    variables: dict[str, str] = {}
+    for a in args.assign:
+        if "=" in a:
+            k, v = a.split("=", 1)
+            variables[k] = v
+
+    return run_target(args.target, targets, variables, set())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

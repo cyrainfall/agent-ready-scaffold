@@ -45,6 +45,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = Path.cwd()
 sys.path.insert(0, str(HERE))
 import paths  # 布局的唯一答案：登记簿与账本在哪，不在这份脚本里写死
+import runtime  # 跨平台：输出统一 UTF-8
 
 REGISTRY = paths.RULES
 LEDGER = paths.LEDGER
@@ -454,6 +455,7 @@ def check(budget: int, tiers: list[str] | None = None) -> list[str]:
 
 
 def main() -> int:
+    runtime.setup()          # 先钉住输出编码，否则 Windows 上第一行 print 就崩
     ap = argparse.ArgumentParser()
     ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
                     help=f"常驻层条数上限（默认 {DEFAULT_BUDGET}）")

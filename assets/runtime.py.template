@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""runtime.py — 跨平台运行时：编码、子进程、换行、路径。
+
+为什么要有这个文件：骨架的判据都是 Python 脚本，而「同一个脚本在 Windows 上会怎样」
+有三个不会在 macOS 上报错的问题。下面每一条都是在这台机器上实测出来的
+（Windows 11 + Python 3.13，中文版，控制台代码页 936），不是推想的：
+
+  1. **GBK 输出崩**。中文版 Windows 的 stdout 编码是 GBK，`print("✓")` 直接
+     UnicodeEncodeError。崩的不是判据，是输出——于是闸门看起来「炸了」，
+     而它其实一个字都没判。更糟的是它崩在 traceback 里，人第一反应是「这技能坏了」，
+     不会想到「这条判据其实什么都没判」。
+
+  2. **子进程双向编码**。父进程用 locale 解码子进程输出，子进程也用 locale 写。
+     两边都是 GBK 时，输出里一有 ✓ 或中文标点就崩在**解码侧**；只修一侧会变成
+     另一侧崩。所以必须两边一起钉死 UTF-8——这是为什么 run() 不让你只传 text=True。
+
+  3. **CRLF 污染产物**。`Path.write_text()` 在 Windows 上把 `\n` 写成 `\r\n`。
+     生成物因此在 macOS 与 Windows 上字节不同 → 指纹闸门换台机器就红，
+     而红的理由跟「谁手改了」毫无关系。闸门一旦开始因为平台差异误报，
+     人就会把它当噪音关掉——这比没有闸门更糟。
+
+这个文件是这三件事的唯一答案，理由和 paths.py 之于布局完全一样：
+散在各脚本里的平台判断会各自漂移，而漏掉的那一处不会在作者的机器上报错，
+只会在别人的机器上炸——那时已经没人记得当初为什么这么写了。
+
+它判不了：你的项目该不该跨平台。有些项目天生只跑在一台机器上，第 3 条就可以不管；
+但只要产物进 git、会被别人 clone 下来跑，第 3 条就是必须的。
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def setup() -> None:
+    """把 stdout/stderr 钉成 UTF-8。幂等；每个入口脚本开头调一次。
+
+    幂等是有意的：脚本之间会互相调用（selftest 跑闸门、scaffold 跑 verify），
+    重复调用不该有任何副作用。调不动就放过——输出难看远好过闸门因此崩掉。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue            # 被换成了非 TextIOWrapper（pytest 捕获、IDE 控制台）
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def child_env() -> dict[str, str]:
+    """子进程的环境：强制 UTF-8，且不依赖调用者事先 export 了什么。"""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def run(cmd, cwd=None, stdin: str | None = None):
+    """跑子进程，两边都按 UTF-8。返回 CompletedProcess，stdout/stderr 是 str。
+
+    不要退回 `text=True` 单用：它按 locale 解码，在中文 Windows 上就是 GBK。
+    也不要指望子进程自己设 PYTHONIOENCODING——那是调用者的责任，而调用者会忘。
+    """
+    return subprocess.run(
+        [str(c) for c in cmd],
+        cwd=str(cwd) if cwd is not None else None,
+        env=child_env(),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        input=stdin,
+        stdin=None if stdin is not None else subprocess.DEVNULL,
+    )
+
+
+def output(p) -> str:
+    """把 CompletedProcess 的两路输出拼起来，给报错和断言用。"""
+    return (p.stdout or "") + (p.stderr or "")
+
+
+def write_text(path, text: str) -> None:
+    """写文本，换行固定 LF。
+
+    直接用 Path.write_text 会在 Windows 上写出 CRLF——那会让「同一个源生成的产物」
+    在两台机器上字节不同，于是指纹闸门开始因为平台差异误报。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def read_text(path) -> str:
+    """读文本。newline=None 会把 CRLF 归一成 LF，于是读进来的东西与平台无关。"""
+    with Path(path).open("r", encoding="utf-8", newline=None) as f:
+        return f.read()
+
+
+def rel(path, root=None) -> str:
+    """相对路径，分隔符固定 '/'。
+
+    用于会进 git 的键（lock 里的对象名、指纹里的上游名、报错文案）：
+    `str(Path.relative_to())` 在 Windows 上给反斜杠，同一个项目在两台机器上
+    就会产出两份不同的键——而锁和指纹是要跨机器核对的。
+    """
+    root = Path(root or Path.cwd())
+    path = Path(path)
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def has_make() -> bool:
+    """这台机器上有没有 make。Windows 默认没有（Git Bash、Anaconda 都不带）。"""
+    return shutil.which("make") is not None
+
+
+def make_or_run(*targets: str) -> list[str]:
+    """跑 make 目标的命令行；没有 make 就退回 tools/run.py（读同一份 Makefile）。"""
+    if has_make():
+        return ["make", *targets]
+    return [sys.executable, str(Path(__file__).resolve().parent / "run.py"), *targets]
